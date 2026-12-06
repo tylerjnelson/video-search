@@ -1,0 +1,37 @@
+# Secret and personal-info scan config for this public repo.
+# Uses gitleaks' default secret rules, plus generic rules for personal data
+# that must never be committed. Machine- or user-specific terms belong in
+# .gitleaks.local.toml (git-ignored); see .gitleaks.local.example.toml.
+
+title = "video-search"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "windows-user-path"
+description = "Windows user profile path with a real username"
+regex = '''(?i)\b[a-z]:\\{1,2}users\\{1,2}[a-z0-9._-]+'''
+[[rules.allowlists]]
+regexes = ['''(?i)users\\{1,2}(public|default|default user|all users)\b''']
+
+[[rules]]
+id = "wsl-windows-user-path"
+description = "WSL path into a Windows user profile with a real username"
+regex = '''(?i)/mnt/[a-z]/users/[a-z0-9._-]+'''
+[[rules.allowlists]]
+regexes = ['''(?i)/users/(public|default)\b''']
+
+[[rules]]
+id = "linux-home-path"
+description = "Linux home directory with a real username"
+regex = '''/home/[a-z0-9._-]+/'''
+[[rules.allowlists]]
+regexes = ['''/home/(user|username|you|example)/''']
+
+[[rules]]
+id = "email-address"
+description = "Email address"
+regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'''
+[[rules.allowlists]]
+regexes = ['''(?i)@(example\.(com|org|net)|users\.noreply\.github\.com)$''', '''^git@github\.com''']

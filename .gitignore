@@ -1,0 +1,63 @@
+# --- Local-only config and notes (never committed) ---
+config.toml
+.env
+.env.*
+!.env.example
+local/
+.gitleaks.local.toml
+.claude/settings.local.json
+
+# --- Runtime data: index, sidecars, thumbnails, logs ---
+data/
+logs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# --- Models and caches ---
+models/
+.cache/
+*.safetensors
+*.bin
+*.onnx
+*.gguf
+*.pt
+
+# --- Media (test files stay local) ---
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.m4v
+*.wmv
+*.wav
+*.mp3
+*.m3u
+
+# --- Python ---
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Secret-scan reports ---
+gitleaks-report.*
+
+# --- OS / editor ---
+*:Zone.Identifier
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

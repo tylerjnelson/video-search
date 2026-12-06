@@ -1,0 +1,12 @@
+# Copy to .gitleaks.local.toml (git-ignored) and fill in terms that identify
+# you or your machine: usernames, real names, hostnames, hardware model
+# strings, private folder names. The pre-commit hook uses this file when it
+# exists, so these terms are blocked without ever being committed.
+
+[extend]
+path = ".gitleaks.toml"
+
+[[rules]]
+id = "personal-terms"
+description = "Personal or machine-specific term"
+regex = '''(?i)\b(your-username|your-hostname|your-gpu-model)\b'''

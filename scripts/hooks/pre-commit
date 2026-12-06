@@ -1,0 +1,25 @@
+#!/usr/bin/env sh
+# Blocks commits that contain secrets or personal info, or that would publish
+# a personal email address as the commit author.
+# Enable once per clone:  git config core.hooksPath scripts/hooks
+set -e
+
+email="$(git config user.email || true)"
+case "$email" in
+  *@users.noreply.github.com) ;;
+  *)
+    echo "pre-commit: user.email must be your GitHub noreply address" >&2
+    echo "  (ID+username@users.noreply.github.com). Set it with:" >&2
+    echo "  git config user.email <id>+<username>@users.noreply.github.com" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "pre-commit: gitleaks is not installed; refusing to commit." >&2
+  echo "Install it: https://github.com/gitleaks/gitleaks#installing" >&2
+  exit 1
+fi
+config=".gitleaks.toml"
+[ -f .gitleaks.local.toml ] && config=".gitleaks.local.toml"
+gitleaks git --pre-commit --staged --redact --no-banner -c "$config"
