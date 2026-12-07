@@ -69,6 +69,7 @@ def extract_audio(path: Path) -> np.ndarray:
         ],
         capture_output=True,
         check=False,
+        process_group=0,  # Ctrl-C in the terminal stops the run, not this decode
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg audio decode failed: {proc.stderr.decode(errors='replace').strip()}")

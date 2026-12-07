@@ -35,6 +35,7 @@ class Captioner:
         from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
         transformers.logging.set_verbosity_error()
+        transformers.logging.disable_progress_bar()  # "Loading weights" bar on the console
         self.torch = torch
         self.model = Qwen3VLForConditionalGeneration.from_pretrained(
             MODEL, dtype=torch.bfloat16, attn_implementation="sdpa"

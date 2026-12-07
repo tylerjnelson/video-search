@@ -16,6 +16,7 @@
 - Text language: lingua on the file's deduplicated text, after removing
   handles, URLs and platform names (watermarks). A language is stored only
   when there is enough text and lingua is confident; otherwise "unknown".
+  Han, kana and Hangul characters count as several letters toward "enough".
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ MIN_SCRIPT_SHARE = 0.5     # ... and at least this share of its letters must be 
 MAX_SCANS = 3              # frames per file whose unsure boxes try every script model
 
 MIN_LANG_LETTERS = 20      # text language needs at least this many letters ...
+WIDE_CHAR_LETTERS = 3      # (a Han, kana or Hangul character counts as this many)
 MIN_LANG_CONF = 0.5        # ... and at least this lingua confidence
 DEDUPE_RATIO = 0.85        # lines at least this similar count as the same line
 
@@ -274,11 +276,22 @@ def _language_detector():
     return _detector
 
 
+def _lang_weight(ch: str) -> int:
+    """Han, kana and Hangul pack about a word into a character: weigh them up."""
+    o = ord(ch)
+    wide = (0x3040 <= o <= 0x30FF or 0x3400 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7A3
+            or 0x1100 <= o <= 0x11FF or 0xF900 <= o <= 0xFAFF)
+    return WIDE_CHAR_LETTERS if wide else 1
+
+
 def text_language(texts: list[str]) -> dict[str, Any]:
-    """Language of on-screen text: {language, prob, letters}; "unknown" below the floors."""
+    """Language of on-screen text: {language, prob, letters}; "unknown" below the floors.
+
+    `letters` is weighted: a Han, kana or Hangul character counts as several.
+    """
     parts = [strip_watermarks(t) for t in texts]
     text = "\n".join(p for p in parts if _letters(p) >= 3)
-    letters = sum(ch.isalpha() for ch in text)
+    letters = sum(_lang_weight(ch) for ch in text if ch.isalpha())
     result = {"language": UNKNOWN, "prob": 0.0, "letters": letters}
     if letters < MIN_LANG_LETTERS:
         return result

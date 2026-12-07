@@ -29,7 +29,9 @@ def run_ffprobe(path: Path, timeout: float = 60) -> dict:
         "-show_format", "-show_streams", str(path.resolve()),
     ]
     try:
-        out = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        # Own process group: Ctrl-C in the terminal stops the run, not this probe.
+        out = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False,
+                             process_group=0)
     except subprocess.TimeoutExpired as e:
         raise ProbeError(f"ffprobe timed out after {timeout}s") from e
     if out.returncode != 0:

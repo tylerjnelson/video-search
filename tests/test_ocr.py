@@ -84,6 +84,9 @@ def test_text_language():
                             "and everyone knows it"])
     assert en["language"] == "en" and en["prob"] >= ocr.MIN_LANG_CONF
     assert ocr.text_language(["Когда пятница наконец-то наступила"])["language"] == "ru"
+    # Short in characters but a full sentence: Hangul and kana/Han count more.
+    assert ocr.text_language(["오늘 날씨가 정말 좋네요", "같이 산책 갈래요"])["language"] == "ko"
+    assert ocr.text_language(["今日はとても暑いですね"])["language"] == "ja"
     short = ocr.text_language(["Blue Kettle"])
     assert short["language"] == ocr.UNKNOWN and short["letters"] < ocr.MIN_LANG_LETTERS
     assert ocr.text_language(["TikTok", "@someone_with_a_long_handle"])["language"] == ocr.UNKNOWN

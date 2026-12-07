@@ -22,6 +22,7 @@ def _ffmpeg_bmps(args: list[str], what: str) -> list[bytes]:
     proc = subprocess.run(
         ["ffmpeg", "-v", "error", "-nostdin", *args, "-f", "image2pipe", "-c:v", "bmp", "-"],
         capture_output=True,
+        process_group=0,  # Ctrl-C in the terminal stops the run, not this decode
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg {what} failed: {proc.stderr.decode(errors='replace')[-500:]}")

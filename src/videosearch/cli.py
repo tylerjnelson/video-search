@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 from . import __version__, db
 from .config import Config, ConfigError, ensure_folders, load_config
@@ -47,14 +51,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _quiet_libraries(record: logging.LogRecord) -> bool:
+    """Console filter: library messages (HTTP clients, model loaders) only from WARNING up."""
+    return record.name.startswith("videosearch") or record.levelno >= logging.WARNING
+
+
 def setup_logging(cfg: Config, verbose: bool) -> None:
-    # Debug output only from this package; libraries (HTTP clients, model loaders)
-    # stay at INFO.
+    # Debug output only from this package; libraries stay at INFO, and reach
+    # the console only from WARNING up (the log file keeps their INFO lines).
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     logging.getLogger("videosearch").setLevel(logging.DEBUG)
     console = logging.StreamHandler()
     console.setLevel(logging.DEBUG if verbose else logging.INFO)
+    console.addFilter(_quiet_libraries)
     console.setFormatter(logging.Formatter("%(message)s"))
     cfg.folders.logs.mkdir(parents=True, exist_ok=True)
     logfile = logging.FileHandler(cfg.folders.logs / "ingest.log", encoding="utf-8")
@@ -64,6 +74,57 @@ def setup_logging(cfg: Config, verbose: bool) -> None:
     root.addHandler(logfile)
 
 
+def parse_until(value: str, now: float | None = None) -> float:
+    """`HH:MM` (local time) -> epoch seconds of its next occurrence after `now`."""
+    try:
+        hh, mm = (int(x) for x in value.split(":"))
+        if not (0 <= hh < 24 and 0 <= mm < 60):
+            raise ValueError
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected HH:MM (24-hour), got {value!r}") from None
+    now_dt = datetime.fromtimestamp(time.time() if now is None else now)
+    target = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if target <= now_dt:
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
+@contextmanager
+def ctrl_c_stops(stop):
+    """First Ctrl-C asks the run to stop after the current file; a second one aborts."""
+    def handler(signum, frame):
+        if stop.requested:
+            raise KeyboardInterrupt
+        stop.requested = True
+        print("\nstopping after the current file (Ctrl-C again to abort now)",
+              file=sys.stderr, flush=True)
+
+    try:
+        old = signal.signal(signal.SIGINT, handler)
+    except ValueError:  # not the main thread: leave Ctrl-C alone
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def _make_stop(args: argparse.Namespace):
+    from .ingest import StopSignal
+
+    stop = StopSignal(deadline=args.until)
+    if args.until is not None:
+        print(f"time limit: stops after the file in progress at "
+              f"{datetime.fromtimestamp(args.until):%a %H:%M}", flush=True)
+    return stop
+
+
+def _print_stopped(reason: str | None) -> None:
+    if reason:
+        print(f"stopped early ({reason}); run again to continue where it stopped")
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
     from .ingest import Ingest
 
@@ -71,18 +132,22 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     ensure_folders(cfg)
     setup_logging(cfg, args.verbose)
     limit = cfg.ingest.default_limit if args.limit is None else args.limit
+    stop = _make_stop(args)
     con = db.connect(cfg.folders.db_path)
     try:
-        r = Ingest(cfg, con, skip_optional=args.skip_captions).run(limit=limit or None)
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, skip_optional=args.skip_captions, stop=stop).run(
+                limit=limit or None)
     finally:
         con.close()
     print(
         f"done {r.done}, new {r.new}, resumed {r.resumed}, duplicates {r.duplicates}, "
         f"failed {r.failed}; still copying {r.waiting}, changed while hashing {r.changed}, "
-        f"left for next run {r.left_for_next_run}"
+        f"part-way (resume next run) {r.unfinished}, left for next run {r.left_for_next_run}"
     )
     for name in r.failures:
         print(f"  failed: {name} (see _failed/{name}.log)")
+    _print_stopped(r.stopped)
     return 1 if r.failed else 0
 
 
@@ -92,16 +157,23 @@ def cmd_caption(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ensure_folders(cfg)
     setup_logging(cfg, args.verbose)
+    stop = _make_stop(args)
     con = db.connect(cfg.folders.db_path)
     try:
-        r = Ingest(cfg, con).backfill("caption", limit=args.limit or None)
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).backfill("caption", limit=args.limit or None)
     finally:
         con.close()
     print(f"captioned {r.done}, failed {r.failed}, missing from library {r.missing}, "
           f"left for next run {r.left_for_next_run}")
     for name in r.failures:
         print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
     return 1 if r.failed else 0
+
+
+UNTIL_HELP = ("stop at this local time (next occurrence), after the file in progress; "
+              "the rest resumes on the next run")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -117,11 +189,13 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("--limit", type=int, help="max files this run (default from config; 0 = no limit)")
     ing.add_argument("--skip-captions", action="store_true",
                      help="skip visual captions (faster); back-fill later with `caption`")
+    ing.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     ing.add_argument("-v", "--verbose", action="store_true", help="debug output")
     ing.set_defaults(func=cmd_ingest)
 
     cap = sub.add_parser("caption", help="add missing visual captions to library files")
     cap.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    cap.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     cap.add_argument("-v", "--verbose", action="store_true", help="debug output")
     cap.set_defaults(func=cmd_caption)
     return p
@@ -134,6 +208,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"videosearch: {e}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("\nvideosearch: aborted; the file in progress starts its current stage again "
+              "on the next run", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

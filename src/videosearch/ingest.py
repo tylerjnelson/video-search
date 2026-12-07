@@ -9,6 +9,11 @@ a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 Optional stages (captions) can be skipped at ingest and back-filled later on
 files already in the library (`Ingest.backfill`). They are not part of
 `pipeline_version`, since nothing downstream depends on them.
+
+A run can be stopped early by a time limit or a stop request (first Ctrl-C).
+The check happens before each file at each stage, so a stop always comes at
+the end of a file's stage. Files that finished every stage still move to the
+library; the rest stay in the inbox and resume on the next run.
 """
 
 from __future__ import annotations
@@ -174,7 +179,7 @@ class OcrStage(Stage):
     """On-screen text per clip and text language; writes `ocr.json`."""
 
     name = "ocr"
-    version = "1"
+    version = "2"  # 2: Han, kana and Hangul weigh more toward the text-language minimum
 
     def __init__(self, reader_factory=None):
         self._factory = reader_factory
@@ -272,6 +277,24 @@ def pipeline_version(stages: list[Stage]) -> str:
     return hashlib.sha256(spec.encode()).hexdigest()[:12]
 
 
+# --------------------------------------------------------------------------- stopping
+
+class StopSignal:
+    """When to stop a run early: a deadline (epoch seconds) and/or a stop request."""
+
+    def __init__(self, deadline: float | None = None, clock=time.time):
+        self.deadline = deadline
+        self.requested = False  # set by the first Ctrl-C
+        self._clock = clock
+
+    def reason(self) -> str | None:
+        if self.requested:
+            return "interrupted"
+        if self.deadline is not None and self._clock() >= self.deadline:
+            return "time limit"
+        return None
+
+
 # --------------------------------------------------------------------------- results
 
 @dataclass
@@ -285,6 +308,8 @@ class IngestResult:
     waiting: int = 0          # modified too recently (still copying)
     changed: int = 0          # changed while being hashed
     left_for_next_run: int = 0
+    unfinished: int = 0       # stopped part-way; stays in the inbox and resumes
+    stopped: str | None = None  # why the run stopped early ("time limit", "interrupted")
     failures: list[str] = field(default_factory=list)
 
     def counts(self) -> dict:
@@ -298,6 +323,7 @@ class BackfillResult:
     failed: int = 0
     missing: int = 0          # library file not found (moved or deleted)
     left_for_next_run: int = 0
+    stopped: str | None = None
     failures: list[str] = field(default_factory=list)
 
     def counts(self) -> dict:
@@ -312,12 +338,30 @@ def _utc_now() -> str:
 
 class Ingest:
     def __init__(self, cfg: Config, con: sqlite3.Connection, stages: list[Stage] | None = None,
-                 skip_optional: bool = False):
+                 skip_optional: bool = False, stop: StopSignal | None = None):
         self.cfg = cfg
         self.con = con
         self.stages = default_stages() if stages is None else stages
         self.skip_optional = skip_optional  # e.g. --skip-captions
+        self.stop = stop or StopSignal()
         self.version = pipeline_version(self.stages)
+
+    def _stopping(self, result: IngestResult | BackfillResult) -> bool:
+        """True once the run should stop; logs the reason the first time."""
+        if result.stopped is None:
+            result.stopped = self.stop.reason()
+            if result.stopped:
+                log.warning("stopping (%s): finished files are kept, the rest resume on the "
+                            "next run", result.stopped)
+        return result.stopped is not None
+
+    def _start_job(self, kind: str, limit: int | None) -> int:
+        until = None
+        if self.stop.deadline is not None:
+            until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.stop.deadline))
+        return self.con.execute(
+            "INSERT INTO jobs(kind, limit_files, until_time) VALUES (?, ?, ?)", (kind, limit, until)
+        ).lastrowid
 
     # -- registration -------------------------------------------------------
 
@@ -480,9 +524,7 @@ class Ingest:
 
     def run(self, limit: int | None = None, now: float | None = None) -> IngestResult:
         con = self.con
-        job_id = con.execute(
-            "INSERT INTO jobs(kind, limit_files) VALUES ('ingest', ?)", (limit,)
-        ).lastrowid
+        job_id = self._start_job("ingest", limit)
         result = IngestResult(job_id)
         status, error = "failed", None
         try:
@@ -494,7 +536,10 @@ class Ingest:
                 ready = ready[:limit]
 
             batch: list[Video] = []
-            for path in ready:
+            for i, path in enumerate(ready):
+                if self._stopping(result):
+                    result.left_for_next_run += len(ready) - i
+                    break
                 try:
                     video = self._register(path, result)
                 except Exception as e:  # unreadable file, etc.
@@ -507,9 +552,10 @@ class Ingest:
                 if video is not None:
                     batch.append(video)
 
-            for stage in self.stages:
-                if stage.optional and self.skip_optional:
-                    continue
+            active = [s for s in self.stages if not (s.optional and self.skip_optional)]
+            for stage in active:
+                if self._stopping(result):
+                    break
                 todo = [v for v in batch if not self._stage_done(v, stage)]
                 if not todo:
                     continue
@@ -517,6 +563,8 @@ class Ingest:
                 stage.load()
                 try:
                     for video in todo:
+                        if self._stopping(result):
+                            break
                         err = self._run_stage(stage, video)
                         if err is not None:
                             self._fail(video, video.path, stage.name, err)
@@ -527,6 +575,10 @@ class Ingest:
                     stage.unload()
 
             for video in batch:
+                if not all(self._stage_done(video, s) for s in active):  # stopped part-way
+                    result.unfinished += 1
+                    log.info("unfinished %s: stays in the inbox", video.path.name)
+                    continue
                 try:
                     self._finish(video)
                     result.done += 1
@@ -535,7 +587,7 @@ class Ingest:
                     result.failed += 1
                     result.failures.append(video.path.name)
 
-            status, error = "done", None
+            status, error = ("stopped" if result.stopped else "done"), None
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
             raise
@@ -573,9 +625,7 @@ class Ingest:
         if not stage.optional:
             raise ValueError(f"stage {stage_name} is not optional")
         con = self.con
-        job_id = con.execute(
-            "INSERT INTO jobs(kind, limit_files) VALUES (?, ?)", (stage_name, limit)
-        ).lastrowid
+        job_id = self._start_job(stage_name, limit)
         result = BackfillResult(job_id)
         status, error = "failed", None
         try:
@@ -590,11 +640,16 @@ class Ingest:
                 else:
                     log.warning("%s: missing from the library: %s", stage_name, video.path)
                     result.missing += 1
-            if present:
+            if present and self._stopping(result):
+                result.left_for_next_run += len(present)
+            elif present:
                 log.info("stage %s: %d file(s)", stage.name, len(present))
                 stage.load()
                 try:
-                    for video in present:
+                    for i, video in enumerate(present):
+                        if self._stopping(result):
+                            result.left_for_next_run += len(present) - i
+                            break
                         err = self._run_stage(stage, video)
                         if err is None:
                             result.done += 1
@@ -606,7 +661,7 @@ class Ingest:
                         result.failures.append(video.path.name)
                 finally:
                     stage.unload()
-            status = "done"
+            status = "stopped" if result.stopped else "done"
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
             raise
