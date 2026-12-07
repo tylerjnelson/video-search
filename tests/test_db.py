@@ -1,0 +1,68 @@
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from videosearch import db
+from videosearch.cli import main
+
+
+def test_fresh_database_is_migrated(tmp_path: Path):
+    con = db.connect(tmp_path / "x.db")
+    assert db.schema_version(con) == db.SCHEMA_VERSION
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"videos", "clips", "video_stages", "jobs", "meta"} <= tables
+    assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_reconnect_is_a_no_op(tmp_path: Path):
+    path = tmp_path / "x.db"
+    db.connect(path).close()
+    con = db.connect(path)
+    assert db.schema_version(con) == db.SCHEMA_VERSION
+
+
+def test_newer_schema_is_refused(tmp_path: Path):
+    path = tmp_path / "x.db"
+    con = db.connect(path)
+    con.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION + 1}")
+    con.close()
+    with pytest.raises(RuntimeError, match="newer"):
+        db.connect(path)
+
+
+def test_meta_roundtrip():
+    con = db.connect(":memory:")
+    assert db.get_meta(con, "k") is None
+    db.set_meta(con, "k", "1")
+    db.set_meta(con, "k", "2")
+    assert db.get_meta(con, "k") == "2"
+
+
+def test_constraints():
+    con = db.connect(":memory:")
+    insert = "INSERT INTO videos(sha256, path, orig_name, size, mtime, status) VALUES (?,?,?,?,?,?)"
+    con.execute(insert, ("h", "/a.mp4", "a.mp4", 1, 0.0, "pending"))
+    with pytest.raises(sqlite3.IntegrityError):  # path is unique
+        con.execute(insert, ("h", "/a.mp4", "a.mp4", 1, 0.0, "pending"))
+    with pytest.raises(sqlite3.IntegrityError):  # status is checked
+        con.execute(insert, ("h", "/b.mp4", "b.mp4", 1, 0.0, "bogus"))
+    with pytest.raises(sqlite3.IntegrityError):  # foreign keys are on
+        con.execute("INSERT INTO clips(video_id, idx, start_s, end_s) VALUES (999, 0, 0, 1)")
+
+
+def test_cli_init_and_status(config_file: Path, capsys):
+    assert main(["-c", str(config_file), "init"]) == 0
+    assert "schema v1" in capsys.readouterr().out
+    inbox = config_file.parent / "videos/inbox"
+    (inbox / "a.mp4").write_bytes(b"x")
+    (inbox / "notes.txt").write_text("x")
+    assert main(["-c", str(config_file), "status"]) == 0
+    out = capsys.readouterr().out
+    assert "1 video file(s) waiting" in out
+    assert "videos: 0 total" in out
+
+
+def test_cli_reports_missing_config(tmp_path: Path, capsys):
+    assert main(["-c", str(tmp_path / "nope.toml"), "status"]) == 2
+    assert "not found" in capsys.readouterr().err

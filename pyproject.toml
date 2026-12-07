@@ -16,8 +16,18 @@ dependencies = [
     "transformers>=4.57",
 ]
 
-[tool.uv]
-package = false
+[project.scripts]
+videosearch = "videosearch.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "videosearch"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.uv.sources]
 # CUDA 12 build: CTranslate2 (faster-whisper) PyPI wheels only load CUDA 12 cuBLAS/cuDNN,
@@ -29,3 +39,8 @@ torchvision = { index = "pytorch-cu126" }
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

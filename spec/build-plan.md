@@ -22,7 +22,7 @@ A query should be able to match any of these:
 - No LLM is used when searching.
 - No cloud APIs.
 - All models must have licenses that allow commercial use (Apache-2.0 or MIT).
-- No custom Windows application. The Windows side uses a browser, a shortcut and Task Scheduler.
+- No custom Windows application. The Windows side uses a browser and a shortcut.
 
 ## 2. Key design decisions
 
@@ -92,7 +92,6 @@ Browser → http://localhost:8700 ──────────────► 
   search, ranked results, preview               ├─ streams video (HTTP range) for preview
   "Open" / "Open at 0:12" / "Show in Explorer" ►└─ launches default player / vlc.exe / explorer.exe
 Start-menu shortcut (.bat) → starts service + opens browser
-Task Scheduler (optional, timed) → wsl.exe -- videosearch ingest
 ```
 
 ```
@@ -139,14 +138,15 @@ query text
 The real paths live in `config.toml`, which is git-ignored. `config.example.toml` is the committed template. The service creates missing folders on first run.
 
 ### Ingest flow
-- **Triggers:**
-  - an **Ingest now** button on the web page
-  - an optional **Windows Task Scheduler** job running `wsl.exe -d Ubuntu -- videosearch ingest` (e.g. nightly, only on AC power). Task Scheduler is used rather than a timer inside WSL because it can start WSL when nothing is running.
-  - a CLI command
+- **Manual trigger only.** The inbox is scanned and ingested only when the user asks:
+  - the **Ingest now** button on the web page (the main way)
+  - the CLI command `videosearch ingest`, for scripting and debugging
+
+  There are no timed or background scans, so nothing touches the inbox until the user starts a run.
 - **Batches:** each run takes a limit, either a number of files (`--limit 500`) or a time budget (`--until 07:00`), and stops cleanly at the end of the current file. The UI exposes the same options. A large first import is then a series of runs. Within a batch, each stage runs over all files before its model unloads, so model loading is paid once per batch rather than once per file.
 - **Captions can be deferred.** `--skip-captions` gets a large import indexed faster (roughly half the GPU time per clip); `videosearch caption` back-fills missing captions later. Captions are not embedded, so back-filling never forces a re-embed.
 - **Pause / resume:** stopping a run never leaves half-written state. Per-stage `done` markers let the next run continue where the last stopped.
-- **No live folder watching.** inotify does not see changes made from Windows on `/mnt/c`, so the service scans the inbox when triggered (and optionally every N minutes while running).
+- **No live folder watching.** inotify does not see changes made from Windows on `/mnt/c`, so the inbox is scanned only when a run starts. The page can show a count of files waiting in the inbox, but it does not ingest them by itself.
 - **Partial copies are skipped.** A file is ready once its size and mtime have not changed for ~2 minutes.
 - **Name collisions** in `library\` get a numeric suffix (`name (2).mp4`).
 - **Moves and renames in Explorer are tolerated.** The DB stores the sha256, and a "rescan library" action re-matches moved or renamed files by hash (quick check by size + mtime first).
@@ -291,8 +291,7 @@ video-search/
 - Keep it only if it improves results on that query type.
 
 ### Phase 5: Automation and polish
-- Task Scheduler job for timed ingest (with setup instructions or a PowerShell script to register it).
-- Optional periodic inbox scan while the service runs; optional systemd autostart.
+- Optional systemd autostart.
 - "Rescan library" for moved or renamed files; near-duplicate flagging; playlist export; PWA install.
 
 ## 10. Risks and open questions
@@ -308,7 +307,7 @@ video-search/
 | Initial ingest of a large library takes days | Batch limits, time budgets, resumable stages; measure per-file cost in Phase 0 |
 | GPU throttling → slow ingestion | Run overnight; resumable stages |
 | Reading videos from `/mnt/c` is slower than the Linux filesystem | Read sequentially; files are small; index lives on the Linux side |
-| WSL shuts down when idle, stopping the service | Shortcut restarts it; Task Scheduler starts WSL for timed ingest |
+| WSL shuts down when idle, stopping the service | Shortcut restarts it; a running ingest keeps WSL awake |
 | The default player (Media Player) can't seek to a time from the command line | VLC for "Open at time"; in-page preview seeks |
 | Browser can't play some codecs (MKV, AVI, some HEVC) | Media Player/VLC buttons; optional low-res preview transcode later |
 | Video folders synced by OneDrive | Check in Phase 0; disable "files on demand" for these folders or move them |
