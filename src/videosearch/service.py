@@ -23,13 +23,12 @@ import logging
 import mimetypes
 import threading
 import time
-from urllib.parse import quote
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Callable, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -39,7 +38,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import neardup, playlist
+from . import neardup
 from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError
@@ -334,33 +333,6 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
         return {"query": q, "lang": lang, "device": searcher.device, "timings_ms": timings,
                 "all": all, "hidden": searcher.hidden, "results": out}
-
-    def playlist_text(q: str, n: int, lang: str | None, all_: bool) -> str:
-        results = searcher.search(q, limit=n, lang=lang, all_matches=all_)
-        with connect() as con:
-            return playlist.build_m3u(results, con, launcher.windows_path)
-
-    @app.get("/api/playlist.m3u")
-    def api_playlist(q: str = "", n: int = Query(20, ge=1, le=100), lang: str | None = None,
-                     all: bool = False):
-        """The search as an extended M3U (UTF-8) with Windows paths, best match first."""
-        text = playlist_text(q, n, lang, all)
-        name = playlist.safe_filename(q)
-        ascii_name = name.encode("ascii", "replace").decode().replace("?", "_")
-        disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"
-        return Response(text.encode("utf-8"), media_type="audio/x-mpegurl; charset=utf-8",
-                        headers={"Content-Disposition": disposition})
-
-    @app.post("/api/playlist/open")
-    def api_playlist_open(q: str = "", n: int = Query(20, ge=1, le=100), lang: str | None = None,
-                          all: bool = False):
-        """Write the search as a playlist into the data folder and open it with the player."""
-        text = playlist_text(q, n, lang, all)
-        if text.count("\n") <= 1:
-            raise HTTPException(404, "nothing to play: no matching video is available")
-        path = cfg.folders.data / "playlists" / "last-search.m3u8"
-        playlist.write_m3u(path, text)
-        return launch(launcher.open_file, str(path), cfg.players.media_player)
 
     @app.get("/api/languages")
     def api_languages():
