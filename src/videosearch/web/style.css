@@ -97,3 +97,4 @@ th { color: var(--muted); font-weight: 600; }
 .nearrow { display: flex; flex-wrap: wrap; gap: 1rem; }
 .nearitem { flex: 1 1 18rem; min-width: 0; border-top: 0; }
 .neardup-thumb { display: block; max-width: 100%; max-height: 10rem; border-radius: 4px; margin-bottom: .3rem; }
+.filecard .media { max-width: 20rem; margin-bottom: .3rem; }

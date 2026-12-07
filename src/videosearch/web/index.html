@@ -17,7 +17,7 @@
   <h1 class="brand">Video search</h1>
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button type="button" role="tab" id="tab-search" data-tab="search" aria-selected="true" aria-controls="view-search">Search</button>
-    <button type="button" role="tab" id="tab-duplicates" data-tab="duplicates" aria-selected="false" aria-controls="view-duplicates">Duplicates</button>
+    <button type="button" role="tab" id="tab-manage" data-tab="manage" aria-selected="false" aria-controls="view-manage">Manage</button>
     <button type="button" role="tab" id="tab-ingest" data-tab="ingest" aria-selected="false" aria-controls="view-ingest">Ingest <span id="job-badge" class="badge badge-live" hidden>running</span></button>
   </nav>
 </header>
@@ -41,14 +41,19 @@
     <div id="results"></div>
   </section>
 
-  <section id="view-duplicates" role="tabpanel" aria-labelledby="tab-duplicates" hidden>
-    <h2>Duplicates</h2>
+  <section id="view-manage" role="tabpanel" aria-labelledby="tab-manage" hidden>
+    <h2>Manage</h2>
     <h3>Possible duplicates</h3>
     <p class="muted">Videos that look like re-encoded, resized or lightly edited copies of each other (different files, nearly the same content). Nothing is hidden or deleted: decide in Explorer, or mark a pair as not a duplicate.</p>
     <div id="near-list"></div>
     <h3>Exact duplicates</h3>
     <p class="muted">Files whose content is identical. The original is the copy shown in search results.</p>
     <div id="dup-list"></div>
+    <h3 id="deleted-head">Deleted</h3>
+    <p class="muted">These files were not found at the last rescan. If you moved them back, run Rescan library (Ingest tab). "Forget" removes a video from the index, with its thumbnails and other index data; video files are never touched.</p>
+    <div id="missing-bar"></div>
+    <p id="missing-msg" class="msg" role="status"></p>
+    <div id="missing-list"></div>
   </section>
 
   <section id="view-ingest" role="tabpanel" aria-labelledby="tab-ingest" hidden>

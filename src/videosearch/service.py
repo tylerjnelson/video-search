@@ -38,7 +38,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import neardup
+from . import manage, neardup
 from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError
@@ -355,17 +355,58 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         groups: dict[int, dict] = {}
         with connect() as con:
             for r in con.execute(
-                    "SELECT d.id AS copy_id, d.path AS copy_path, d.missing AS copy_missing, "
-                    "o.id AS orig_id, o.path AS orig_path, o.missing AS orig_missing "
+                    "SELECT d.id AS copy_id, d.missing AS copy_missing, "
+                    "o.id AS orig_id, o.missing AS orig_missing "
                     "FROM videos d JOIN videos o ON o.id = d.duplicate_of ORDER BY o.id, d.id"):
                 g = groups.setdefault(r["orig_id"], {
-                    "original": {"video_id": r["orig_id"], "file_name": Path(r["orig_path"]).name,
-                                 "path": r["orig_path"], "missing": bool(r["orig_missing"])},
+                    "original": dict(video_card(con, r["orig_id"]), missing=bool(r["orig_missing"])),
                     "copies": []})
-                g["copies"].append({"video_id": r["copy_id"],
-                                    "file_name": Path(r["copy_path"]).name, "path": r["copy_path"],
-                                    "missing": bool(r["copy_missing"])})
+                g["copies"].append(dict(video_card(con, r["copy_id"]),
+                                        missing=bool(r["copy_missing"])))
         return {"groups": list(groups.values())}
+
+    @app.get("/api/missing")
+    def api_missing():
+        """Videos the last rescan did not find (file gone), with what the index still knows."""
+        out = []
+        with connect() as con:
+            for r in manage.missing_videos(con):
+                out.append(dict(video_card(con, r["id"]),
+                                kind="duplicate" if r["duplicate_of"] is not None else "original",
+                                ingested_at=r["ingested_at"] or r["added_at"]))
+        return {"videos": out, "count": len(out)}
+
+    def forget_job(fn, *args) -> dict:
+        """Run `fn` under the job lock (409 while a job runs), then reload the search index."""
+        if jobs.running():
+            raise HTTPException(409, f"a {jobs.current()['job']['kind']} job is already running")
+        lock = JobLock(cfg.folders.data)
+        try:
+            lock.acquire("forget")
+        except JobBusy as e:
+            raise HTTPException(409, str(e)) from None
+        try:
+            with connect() as con:
+                result = fn(cfg, con, *args)
+        except manage.ForgetError as e:
+            raise HTTPException(e.status, str(e)) from None
+        finally:
+            lock.release()
+        try:
+            searcher.refresh()
+        except Exception:
+            log.exception("could not reload the search index after forgetting")
+        return {"ok": True, "forgotten": len(result.forgotten), "skipped": len(result.skipped),
+                "sidecars_removed": result.sidecars_removed}
+
+    @app.post("/api/missing/forget_all")
+    def api_missing_forget_all():
+        """Remove every missing video from the index (never a file); see `manage`."""
+        return forget_job(manage.forget_all)
+
+    @app.post("/api/missing/{video_id}/forget")
+    def api_missing_forget(video_id: int):
+        return forget_job(manage.forget, video_id)
 
     @app.get("/api/neardup")
     def api_neardup():
@@ -383,13 +424,20 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                 "threshold": cfg.duplicates.near_threshold}
 
     def video_card(con, video_id: int) -> dict:
-        v = con.execute("SELECT id, path, duration, width, height, size FROM videos WHERE id=?",
-                        (video_id,)).fetchone()
-        clip = con.execute("SELECT id, thumb_path FROM clips WHERE video_id=? ORDER BY idx LIMIT 1",
-                           (video_id,)).fetchone()
+        # A duplicate record carries no probe data: its original's (same content) stand in.
+        v = con.execute(
+            "SELECT v.id, v.path, v.size, COALESCE(v.duration, o.duration) AS duration, "
+            "COALESCE(v.width, o.width) AS width, COALESCE(v.height, o.height) AS height "
+            "FROM videos v LEFT JOIN videos o ON o.id = v.duplicate_of WHERE v.id=?",
+            (video_id,)).fetchone()
+        # A duplicate record has no clips of its own: its original's (same content) stand in.
+        clip = con.execute(
+            "SELECT c.id, c.thumb_path FROM clips c JOIN videos cv ON cv.id = c.video_id "
+            "WHERE cv.sha256 = (SELECT sha256 FROM videos WHERE id=?) "
+            "ORDER BY c.video_id, c.idx LIMIT 1", (video_id,)).fetchone()
         return {"video_id": v["id"], "file_name": Path(v["path"]).name, "path": v["path"],
                 "duration": v["duration"], "width": v["width"], "height": v["height"],
-                "size": v["size"],
+                "size": v["size"], "video_url": f"/api/video/{v['id']}",
                 "thumbnail": f"/api/thumb/{clip['id']}" if clip and clip["thumb_path"] else None}
 
     @app.post("/api/neardup/{pair_id}/dismiss")

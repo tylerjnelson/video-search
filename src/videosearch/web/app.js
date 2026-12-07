@@ -394,7 +394,7 @@
     }, function () { /* the filter stays at "All languages" */ });
   }
 
-  // ------------------------------------------------------------------ duplicates
+  // ------------------------------------------------------------------ manage
 
   function fmtSize(n) {
     if (n == null) return "";
@@ -411,19 +411,43 @@
     return bits.join(" · ");
   }
 
+  /* One file as a card, shared by the possible duplicates, the exact duplicates and the
+     deleted lists. A present file gets the same hover/click preview as a search result and the
+     Open / Show in Explorer / Copy path actions; a missing one only its (static) thumbnail.
+     o.badges: [{text, cls}], o.note: extra node, o.actions: node replacing the file actions. */
+  function renderFileCard(v, o) {
+    o = o || {};
+    var gone = !!v.missing || !!o.gone;
+    var media;
+    if (gone) {
+      media = h("div", { class: "media" }, v.thumbnail
+        ? h("img", { src: v.thumbnail, alt: "", loading: "lazy" })
+        : h("div", { class: "noimg" }, "no thumbnail"));
+    } else {
+      media = makePreview(v, 0).el;
+    }
+    var title = h("div", null, h("strong", null, v.file_name));
+    (o.badges || []).forEach(function (b) {
+      title.appendChild(document.createTextNode(" "));
+      title.appendChild(h("span", { class: "badge" + (b.cls ? " " + b.cls : "") }, b.text));
+    });
+    var actions = o.actions;
+    if (!actions) {
+      actions = gone
+        ? h("p", { class: "muted small" }, "File not found. Run Rescan library after moving or restoring it.")
+        : makeActions({ videoId: v.video_id });
+    }
+    return h("div", { class: "dupitem nearitem filecard" }, media, title,
+      h("div", { class: "muted small" }, videoInfo(v)),
+      h("div", { class: "pathline" }, v.path), o.note, actions);
+  }
+
   function renderNearPair(p, box, refresh) {
     var msg = h("p", { class: "msg", role: "status" });
     var card = h("div", { class: "dupgroup nearpair" },
       h("h3", null, "Similarity " + Number(p.score).toFixed(3)));
     var row = h("div", { class: "nearrow" });
-    p.videos.forEach(function (v) {
-      row.appendChild(h("div", { class: "dupitem nearitem" },
-        v.thumbnail ? h("img", { class: "neardup-thumb", src: v.thumbnail, alt: "", loading: "lazy" }) : null,
-        h("div", null, h("strong", null, v.file_name)),
-        h("div", { class: "muted small" }, videoInfo(v)),
-        h("div", { class: "pathline" }, v.path),
-        makeActions({ videoId: v.video_id })));
-    });
+    p.videos.forEach(function (v) { row.appendChild(renderFileCard(v, null)); });
     card.appendChild(row);
     card.appendChild(h("div", { class: "actions" },
       h("button", { type: "button", onclick: function () {
@@ -435,10 +459,15 @@
     box.appendChild(card);
   }
 
+  function resetList(box) {
+    if (activePreview) activePreview.stop();
+    clear(box);
+  }
+
   function loadNearDuplicates() {
     var box = $("near-list");
     return api("/api/neardup").then(function (d) {
-      clear(box);
+      resetList(box);
       if (!d.pairs.length) {
         box.appendChild(h("p", { class: "empty" }, "No possible duplicates" +
           (d.dismissed ? " (" + d.dismissed + " dismissed)." : ".")));
@@ -451,29 +480,79 @@
     });
   }
 
-  function loadDuplicates() {
-    loadNearDuplicates();
+  function loadExactDuplicates() {
     var box = $("dup-list");
-    api("/api/duplicates").then(function (d) {
-      clear(box);
+    return api("/api/duplicates").then(function (d) {
+      resetList(box);
       if (!d.groups.length) { box.appendChild(h("p", { class: "empty" }, "No duplicates recorded.")); return; }
       d.groups.forEach(function (g) {
         var grp = h("div", { class: "dupgroup" },
           h("h3", null, g.original.file_name + " — " + (g.copies.length + 1) + " files"));
+        var row = h("div", { class: "nearrow" });
         [{ f: g.original, label: "original" }].concat(g.copies.map(function (c) { return { f: c, label: "copy" }; }))
           .forEach(function (it) {
-            grp.appendChild(h("div", { class: "dupitem" },
-              h("div", null, h("strong", null, it.f.file_name), " ", h("span", { class: "badge" }, it.label),
-                it.f.missing ? h("span", { class: "badge badge-dup" }, "missing") : null),
-              h("div", { class: "pathline" }, it.f.path),
-              it.f.missing ? h("p", { class: "muted small" }, "File not found. Run Rescan library after moving or restoring it.")
-                           : makeActions({ videoId: it.f.video_id })));
+            row.appendChild(renderFileCard(it.f, { badges: [{ text: it.label }]
+              .concat(it.f.missing ? [{ text: "missing", cls: "badge-dup" }] : []) }));
           });
+        grp.appendChild(row);
         box.appendChild(grp);
       });
     }, function (e) {
       clear(box);
       box.appendChild(h("p", { class: "msg err" }, "Could not load duplicates: " + e.message));
+    });
+  }
+
+  function renderMissingItem(v, refresh) {
+    var msg = h("p", { class: "msg", role: "status" });
+    var actions = h("div", null, h("div", { class: "actions" },
+      h("button", { type: "button", onclick: function () {
+        setMsg(msg, "Forgetting…");
+        post("/api/missing/" + v.video_id + "/forget").then(function () { refresh(); },
+          function (e) { setMsg(msg, "Could not forget: " + e.message, "err"); });
+      } }, "Forget")), msg);
+    var note = h("div", { class: "muted small" }, "Added " + (fmtDate(v.ingested_at) || "unknown"));
+    return renderFileCard(v, { gone: true, actions: actions, note: note, badges: [
+      { text: v.kind === "duplicate" ? "exact duplicate record" : "original",
+        cls: v.kind === "duplicate" ? "badge-dup" : "" }] });
+  }
+
+  function loadMissing() {
+    var box = $("missing-list"), bar = $("missing-bar");
+    return api("/api/missing").then(function (d) {
+      resetList(box);
+      clear(bar);
+      if (!d.videos.length) { box.appendChild(h("p", { class: "empty" }, "Nothing was lost.")); return; }
+      var msg = h("p", { class: "msg", role: "status" });
+      bar.appendChild(h("div", { class: "actions" },
+        h("button", { type: "button", onclick: function () {
+          if (!window.confirm("Forget all " + d.videos.length + " missing video(s)? Their index entries and " +
+                              "thumbnails are removed; no video file is touched.")) return;
+          setMsg(msg, "Forgetting…");
+          post("/api/missing/forget_all").then(function (r) {
+            loadMissing().then(function () {
+              if (r.skipped) setMsg($("missing-msg"), r.skipped + " kept: a copy is still in the library. Run Rescan library.", "err");
+            });
+            loadStatus();
+          }, function (e) { setMsg(msg, "Could not forget: " + e.message, "err"); });
+        } }, "Forget all (" + d.videos.length + ")")));
+      bar.appendChild(msg);
+      var row = h("div", { class: "nearrow" });
+      d.videos.forEach(function (v) {
+        row.appendChild(renderMissingItem(v, function () { loadMissing(); loadStatus(); }));
+      });
+      box.appendChild(row);
+    }, function (e) {
+      clear(box);
+      box.appendChild(h("p", { class: "msg err" }, "Could not load deleted files: " + e.message));
+    });
+  }
+
+  function loadManage() {
+    loadNearDuplicates();
+    loadExactDuplicates();
+    loadMissing().then(function () {
+      if (location.hash === "#deleted") $("deleted-head").scrollIntoView();
     });
   }
 
@@ -483,7 +562,7 @@
 
   function statsList(rows) {
     var dl = h("dl", { class: "stats" });
-    rows.forEach(function (r) { dl.appendChild(h("dt", null, r[0])); dl.appendChild(h("dd", null, String(r[1]))); });
+    rows.forEach(function (r) { dl.appendChild(h("dt", null, r[0])); dl.appendChild(h("dd", null, r[1] instanceof Node ? r[1] : String(r[1]))); });
     return dl;
   }
 
@@ -495,7 +574,7 @@
       ["Ready to ingest", ib.ready], ["Still copying", ib.waiting], ["In _failed", ib.failed]]));
     libEl.appendChild(statsList([
       ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
-      ["Missing files", lib.missing], ["Possible duplicates", lib.possible_duplicates],
+      ["Missing files", lib.missing ? h("a", { href: "#deleted" }, String(lib.missing)) : 0], ["Possible duplicates", lib.possible_duplicates],
       ["Clips", lib.clips], ["Searchable clips", lib.searchable_clips],
       ["Out of date: translations", old.translate.videos + " videos"],
       ["Out of date: audio", old.audio.videos + " videos"],
@@ -684,17 +763,18 @@
 
   function currentTab() {
     var t = location.hash.replace(/^#/, "");
-    return t === "duplicates" || t === "ingest" ? t : "search";
+    if (t === "duplicates" || t === "deleted") return "manage";   // older links
+    return t === "manage" || t === "ingest" ? t : "search";
   }
 
   function route() {
     var tab = currentTab();
-    ["search", "duplicates", "ingest"].forEach(function (t) {
+    ["search", "manage", "ingest"].forEach(function (t) {
       $("view-" + t).hidden = t !== tab;
       $("tab-" + t).setAttribute("aria-selected", t === tab ? "true" : "false");
     });
     if (tab === "search") { syncForm(currentParams()); runSearch(false); }
-    else if (tab === "duplicates") loadDuplicates();
+    else if (tab === "manage") loadManage();
     else { loadStatus(); loadJobList(); }
   }
 

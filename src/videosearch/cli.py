@@ -358,6 +358,43 @@ def cmd_rescan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_forget_missing(args: argparse.Namespace) -> int:
+    from . import manage
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, False)
+    lock = job_lock(cfg.folders.data, "forget")
+    con = db.connect(cfg.folders.db_path)
+    try:
+        rows = manage.missing_videos(con)
+        if not rows:
+            print("no missing videos")
+            return 0
+        print(f"{len(rows)} video(s) whose file was not found at the last rescan:")
+        for r in rows:
+            kind = "copy" if r["duplicate_of"] is not None else "original"
+            print(f"  {r['path']}  ({kind})")
+        print("Forgetting removes them from the index and deletes their thumbnails and other "
+              "index data; no video file is touched.")
+        if not args.yes:
+            try:
+                answer = input("Forget them? [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                print("nothing forgotten")
+                return 0
+        r = manage.forget_all(cfg, con)
+    finally:
+        con.close()
+        lock.release()
+    print(f"forgot {len(r.forgotten)} video(s), removed {r.sidecars_removed} sidecar folder(s)")
+    if r.skipped:
+        print(f"{len(r.skipped)} kept: a copy is still in the library (run `videosearch rescan`)")
+    return 0
+
+
 def cmd_experiment(args: argparse.Namespace) -> int:
     from . import experiment as ex
 
@@ -622,6 +659,12 @@ def build_parser() -> argparse.ArgumentParser:
     rsc.add_argument("-v", "--verbose", action="store_true", help="list moved, missing and new "
                                                                  "duplicate files")
     rsc.set_defaults(func=cmd_rescan)
+
+    fm = sub.add_parser("forget-missing", help="remove the videos flagged missing by a rescan from "
+                                               "the index (and their thumbnails and index data); "
+                                               "video files are never touched")
+    fm.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
+    fm.set_defaults(func=cmd_forget_missing)
 
     exp = sub.add_parser("experiment", help="experiments on top of the index (nothing in the "
                                             "default pipeline changes)")
