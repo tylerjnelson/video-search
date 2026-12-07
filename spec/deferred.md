@@ -13,13 +13,11 @@ All of these values were chosen on a small test library (a few dozen clips). The
 | `[search] keyword_weight` | 0.5 | RRF weight of the keyword retriever. Weight 1.0 gave identical results on the small set, so it was never separated from 0.5. |
 | `[duplicates] near_threshold` | 0.90 | Measured on a scratch library of a few dozen videos plus generated copies. Synthetic test patterns scored as low as 0.72 against their own copies, so heavily edited, uniform content may be missed; natural footage was cleanly separated (0.955 and up against 0.46 and below). Re-check on real data. |
 | `[duplicates] near_min_duration_ratio` | 0.5 | Only a guard against short-against-long pairs; not tuned. |
-| `[groups] assign_threshold` | 0.55 | Cosine of a video to a group centroid needed to join it. |
-| `[groups] move_margin` | 0.08 | How much better another group must be to take a video. |
-| `[groups] cluster_threshold` | 0.60 | Average-linkage similarity needed to form a new group (keep it at or above `assign_threshold`). |
 | `[groups] min_group_size` | 3 | Smallest new group. |
-| `[groups] max_group_size` | 150 | A bigger group is split in two. |
+| `[groups] max_group_size` | 150 | A bigger group is split by its most common secondary subject. |
+| `groups.GENERIC`, `DECENT` (0.4), `GENERIC_RATIO` (0.5), position weights | | Constants in `groups.py`, chosen after one dry run on a small real library (about 150 videos). Check the generic set, how much weight makes a second subject count, and whether many singleton subjects leaving videos unsorted is acceptable (a synonym or broader-category step may be needed). |
 
-The grouping numbers came from 190 pairs of video vectors on a small mixed library (unrelated pairs 0.18 to 0.53, same-kind pairs 0.56 to 0.82). No larger corpus with vectors was available. Also untested at scale: the leader-clustering reduction used when the first regroup runs on a large flat library (the unsorted pool is capped for the pairwise matrix), group naming quality, and how often automatic moves look wrong to the library owner.
+Grouping now depends on the subjects stage: folder quality is only as good as the captioner's subject lists and the `subjects.SYNONYMS` table (one word per thing). Two-part split folders and the merge of same-key folders are untested at scale.
 
 Other numbers that are estimates until a real batch runs:
 - Ingest throughput. Per-stage timings were measured on a handful of clips; the plan's estimate of roughly 500 clips an hour is to be confirmed on the first large batch, including GPU throttling on sustained runs.

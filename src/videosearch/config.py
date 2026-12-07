@@ -7,12 +7,16 @@ directory that contains it.
 
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+log = logging.getLogger(__name__)
 ENV_VAR = "VIDEOSEARCH_CONFIG"
+# [groups] keys of the earlier, embedding-based grouping: still accepted, ignored
+OLD_GROUP_KEYS = ("assign_threshold", "move_margin", "cluster_threshold")
 KEYWORD_MODES = ("quoted", "always", "never")
 FAILED_DIRNAME = "_failed"
 
@@ -69,14 +73,11 @@ class Duplicates:
 
 @dataclass(frozen=True)
 class Groups:
-    """Automatic grouping of library videos into subfolders (see groups.py). Provisional values."""
+    """Automatic grouping of library videos into subfolders by subject (see groups.py). Provisional values."""
     enabled: bool = True
     unsorted_folder: str = "_unsorted"   # where new videos wait; also the library folder itself
-    assign_threshold: float = 0.55       # min cosine of a video to a group's centroid to join it
-    move_margin: float = 0.08            # another group must beat the current one by this much
-    cluster_threshold: float = 0.60      # min average-linkage cosine to form a new group
     min_group_size: int = 3
-    max_group_size: int = 150            # a bigger group is split in two
+    max_group_size: int = 150            # a bigger group is split by a secondary subject
 
 
 @dataclass(frozen=True)
@@ -163,7 +164,11 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
     if not 0.0 <= dups.near_min_duration_ratio <= 1.0:
         raise ConfigError("[duplicates] near_min_duration_ratio must be between 0 and 1; "
                           f"got {dups.near_min_duration_ratio!r}")
-    groups = Groups(**_known(Groups, _section(raw, "groups"), "groups"))
+    groups_raw = dict(_section(raw, "groups"))
+    old = [k for k in OLD_GROUP_KEYS if groups_raw.pop(k, None) is not None]
+    if old:
+        log.warning("[groups] %s no longer used (grouping follows subjects); ignored", ", ".join(old))
+    groups = Groups(**_known(Groups, groups_raw, "groups"))
     _check_groups(groups)
     return Config(
         folders=folders,
@@ -177,11 +182,6 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
 
 
 def _check_groups(g: Groups) -> None:
-    for key in ("assign_threshold", "cluster_threshold"):
-        if not 0.0 < getattr(g, key) <= 1.0:
-            raise ConfigError(f"[groups] {key} must be in (0, 1]; got {getattr(g, key)!r}")
-    if not 0.0 <= g.move_margin <= 1.0:
-        raise ConfigError(f"[groups] move_margin must be between 0 and 1; got {g.move_margin!r}")
     if not isinstance(g.min_group_size, int) or g.min_group_size < 2:
         raise ConfigError("[groups] min_group_size must be a whole number of at least 2")
     if not isinstance(g.max_group_size, int) or g.max_group_size < 2 * g.min_group_size:

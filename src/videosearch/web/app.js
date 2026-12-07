@@ -816,7 +816,7 @@
     var c = job.counts, rep = job.report || {};
     box.appendChild(statsList([
       ["Videos looked at", c.videos], ["Files moved", c.moved], ["New groups", c.new_groups],
-      ["Splits", c.splits], ["Moved to unsorted", c.to_unsorted], ["Copies that followed", c.copies_moved],
+      ["Splits", c.splits], ["Folders renamed", c.renamed], ["Moved to unsorted", c.to_unsorted], ["Copies that followed", c.copies_moved],
       ["Empty folders removed", c.removed_folders], ["Failed (retried next run)", c.failed],
       ["Time", c.seconds + " s"]]));
     function list(title, items, fmt) {
@@ -827,6 +827,7 @@
       box.appendChild(ul);
     }
     list("New groups", rep.new_groups, function (g) { return g.name + " (" + g.size + " videos)"; });
+    list("Renamed folders", rep.renames, function (g) { return g.from + " → " + g.to + " (" + g.size + " videos)"; });
     list("Splits", rep.splits, function (g) { return g.from + " → " + g.to + " (" + g.size + " videos)"; });
     list("Moved", rep.moves, function (m) { return m.path + "  (" + m.reason + ")"; });
     list("Failed", rep.failed, function (x) { return x; });

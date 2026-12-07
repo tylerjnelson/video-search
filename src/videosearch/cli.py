@@ -406,11 +406,13 @@ def cmd_regroup(args: argparse.Namespace) -> int:
     verb = "would move" if args.dry_run else "moved"
     print(f"{r.videos} video(s) in {r.groups} group folder(s): {verb} {r.moved} file(s) "
           f"({r.copies_moved} copies of originals, {r.to_unsorted} to the unsorted folder), "
-          f"{r.new_groups} new group(s), {r.splits} split(s)"
+          f"{r.new_groups} new group(s), {r.splits} split(s), {r.renamed} folder(s) renamed"
           + ("" if args.dry_run else f", {r.removed_folders} empty folder(s) removed")
           + f"; {r.failed} failed; {r.seconds:.1f} s")
     for g in r.new_group_list:
         print(f"  new group: {g['name']} ({g['size']} videos)")
+    for g in r.rename_list:
+        print(f"  renamed: {g['from']} -> {g['to']} ({g['size']} videos)")
     for g in r.split_list:
         print(f"  split: {g['from']} -> {g['to']} ({g['size']} videos)")
     if args.verbose:
@@ -734,10 +736,10 @@ def build_parser() -> argparse.ArgumentParser:
                                                                  "duplicate files")
     rsc.set_defaults(func=cmd_rescan)
 
-    rg = sub.add_parser("regroup", help="sort library videos into group subfolders by similarity "
+    rg = sub.add_parser("regroup", help="sort library videos into group subfolders by their main subject "
                                         "(moves files; see [groups] in the config)")
     rg.add_argument("--dry-run", action="store_true", help="show the planned moves, new groups "
-                                                           "and splits; change nothing")
+                                                           "splits and renames; change nothing")
     rg.add_argument("-v", "--verbose", action="store_true", help="list every move")
     rg.set_defaults(func=cmd_regroup)
 
