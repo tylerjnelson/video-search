@@ -119,6 +119,37 @@ def test_duplicate_is_recorded_and_moved_with_suffix(env, media):
     assert list(cfg.folders.inbox.glob("*.mp4")) == []
 
 
+def test_same_name_different_video_is_kept_as_new(env, media, tmp_path):
+    """A new video whose file name is already taken in the library is a separate video:
+    indexed on its own, moved in under a numbered name, and the existing file untouched."""
+    cfg, con = env
+    green = make_video(tmp_path / "green.mp4", seconds=3, color="green")
+    drop(media["red"], cfg.folders.inbox, "a.mp4")
+    Ingest(cfg, con).run()
+    first = cfg.folders.library / "a.mp4"
+    first_bytes = first.read_bytes()
+
+    drop(media["blue"], cfg.folders.inbox, "a.mp4")   # same name, other content
+    r = Ingest(cfg, con).run()
+    assert (r.new, r.duplicates, r.done, r.failed) == (1, 0, 1, 0)
+    drop(green, cfg.folders.inbox, "a.mp4")           # and once more
+    r = Ingest(cfg, con).run()
+    assert (r.new, r.duplicates, r.done, r.failed) == (1, 0, 1, 0)
+
+    assert first.read_bytes() == first_bytes
+    lib = cfg.folders.library
+    assert sorted(p.name for p in lib.iterdir() if p.is_file()) == \
+        ["a (2).mp4", "a (3).mp4", "a.mp4"]
+    assert (lib / "a (2).mp4").read_bytes() == media["blue"].read_bytes()
+    assert (lib / "a (3).mp4").read_bytes() == green.read_bytes()
+    rows = videos(con)
+    assert [v["status"] for v in rows] == ["done", "done", "done"]
+    assert all(v["duplicate_of"] is None for v in rows)
+    assert len({v["sha256"] for v in rows}) == 3
+    assert [Path(v["path"]).name for v in rows] == ["a.mp4", "a (2).mp4", "a (3).mp4"]
+    assert list(cfg.folders.inbox.glob("*.mp4")) == []
+
+
 def test_two_copies_in_one_batch(env, media):
     cfg, con = env
     drop(media["red"], cfg.folders.inbox, "x1.mp4")
