@@ -9,6 +9,10 @@ Retrievers (top `CANDIDATES` each, filters applied before truncation). The keywo
 takes part according to `keyword_mode`: "quoted" (default: only when the query contains a
 "quoted phrase", otherwise the search is meaning-only), "always" or "never".
   * vector:  query embedded with the query instruction, cosine via matrix product.
+  * subject: always on (not tied to `keyword_mode`): the query's content words and two-word
+             phrases are canonicalised (`subjects.canonical`) and clips whose `subjects`
+             contain one of them are ranked by the number of matched terms, then by the
+             position of the matched subject (first subject = strongest).
   * keyword: FTS5 BM25 over `clips_fts` (unicode61) and, for tokens of 3+ characters,
              `clips_fts_tri` (trigram, which is what finds CJK substrings). A clip's
              keyword rank is the better of its two ranks, so a word-and-substring hit is
@@ -24,7 +28,11 @@ its content terms (all of them for 1-2 terms, at least half for 3 or more). Cove
 counted per clip and per term over both indexes (one FTS5 MATCH per term, restricted to the
 candidate clips). A clip matching one word of a long query gets no keyword credit.
 
-Relevance cutoff: a clip without a (gated) keyword hit is dropped when its raw cosine is
+A subject hit is exact (the stored subject, or the last word of a longer one such as "black
+cat", equals the canonical term) and needs no coverage gate. It is fused with weight
+`DEFAULT_WEIGHTS["subject"]`.
+
+Relevance cutoff: a clip without a (gated) keyword hit or a subject hit is dropped when its raw cosine is
 below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
 Both values are provisional (see spec/deferred.md). `all_matches=True` switches the cutoff off.
 
@@ -46,7 +54,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import db, embed, neardup
+from . import db, embed, neardup, subjects as subj
 from .config import KEYWORD_MODES
 
 log = logging.getLogger(__name__)
@@ -58,11 +66,12 @@ SNIPPET_CHARS = 200
 SNIPPET_TOKENS = 24
 HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
 CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
-DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5}   # meaning first, words as a boost
+DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.8}   # meaning first, words as a boost
 MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
 SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
 COVERAGE_FRACTION = 0.5   # longer queries: share of terms a keyword hit must cover
+SUBJECT_CANDIDATES = 2000 # subject hits kept (every clip with the subject should be found)
 
 
 # --------------------------------------------------------------------------- query text
@@ -73,6 +82,10 @@ _PHRASE = re.compile(r'"([^"]*)"')
 STOPWORDS = frozenset(
     "a an the of to in on at by for with from and or is are was were be it its this that "
     "as i you he she we they my your his her our their there here do does did".split())
+
+
+# Words of a query about the clip rather than its subject.
+QUERY_FILLER = frozenset("video videos clip clips footage scene showing shows someone something".split())
 
 
 def query_parts(text: str) -> list[tuple[str, bool]]:
@@ -97,6 +110,22 @@ def query_terms(text: str) -> list[str]:
     return [t for t, _ in query_parts(text)]
 
 
+def subject_terms(text: str) -> list[str]:
+    """Canonical subject terms of a query: each content word and each two-word phrase of
+    neighbouring content words (so "video game" and "cat" are both tried), no repeats."""
+    words = [re.sub(r"[^\w'-]+", " ", w).strip() for w in text.lower().split()]
+    words = [w for w in words if w]
+    skip = STOPWORDS | QUERY_FILLER
+    singles = [w for w in words if w not in skip]
+    pairs = [f"{a} {b}" for a, b in zip(words, words[1:]) if a not in skip and b not in skip]
+    out: list[str] = []
+    for term in [*singles, *pairs]:
+        c = subj.canonical(term)
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
 def required_coverage(n_terms: int) -> int:
     """How many distinct query terms a keyword hit must match to count."""
     if n_terms <= SHORT_QUERY_TERMS:
@@ -118,7 +147,7 @@ class ClipHit:
     start: float
     end: float
     score: float
-    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram (1-based)
+    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject (1-based)
     similarity: float | None = None  # raw cosine of the query and this clip
 
 
@@ -143,6 +172,7 @@ class VideoResult:
     ranks: dict[str, int | None]    # per-retriever rank of the best clip
     similarity: float | None = None  # raw cosine of the query and the best clip (None: no vector)
     translation: str | None = None   # English text of the best clip's non-English speech
+    subjects: list[str] = field(default_factory=list)   # main subjects of the best clip
     possible_duplicates: list[dict] = field(default_factory=list)  # [{video_id, path, score, pair_id}]
     more_matches: list[ClipHit] = field(default_factory=list)
     more_total: int = 0
@@ -203,7 +233,7 @@ class Searcher:
         self.last_used: float | None = None   # time.time() of the last search
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
         # Hooks for the evaluation harness (see eval.py); the service leaves them alone.
-        self.retrievers = frozenset({"vector", "keyword"})   # which retrievers take part
+        self.retrievers = frozenset({"vector", "keyword", "subject"})   # which retrievers take part
         self.matrix_override: np.ndarray | None = None       # replaces the clip vectors (rows as `_ids`)
         self.query_cache: dict[str, np.ndarray] | None = None  # memoises query vectors when a dict
         self._embedder = None
@@ -366,6 +396,35 @@ class Searcher:
             return []
 
     @staticmethod
+    def _subject_ranking(con: sqlite3.Connection, terms: list[str],
+                         lang: str | None) -> list[int]:
+        """Clips whose subjects contain one of the canonical `terms` (a subject equals the term,
+        or a longer subject ends with it: "black cat" for "cat"). Clips matching more terms come
+        first, then the earlier the matched subject stands in the clip's list."""
+        if not terms:
+            return []
+        # Canonical terms hold no LIKE wildcards (see `subjects.canonical`).
+        like = " OR ".join("c.subjects LIKE ?" for _ in terms)
+        args: list = [f"%{t}%" for t in terms]
+        sql = ("SELECT c.id, c.subjects FROM clips c JOIN videos v ON v.id = c.video_id "
+               f"WHERE ({like}) AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")
+        if lang:
+            sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
+            args += [lang.lower()] * 2
+        hits: list[tuple[int, int, int]] = []     # (-matched terms, best position, clip id)
+        for cid, stored in con.execute(sql, args):
+            subs = subj.split_subjects(stored)
+            positions = []
+            for t in terms:
+                at = [i for i, s in enumerate(subs) if s == t or s.endswith(" " + t)]
+                if at:
+                    positions.append(at[0])
+            if positions:
+                hits.append((-len(positions), min(positions), cid))
+        hits.sort()
+        return [cid for _, _, cid in hits[:SUBJECT_CANDIDATES]]
+
+    @staticmethod
     def _gate(con: sqlite3.Connection, parts: list[tuple[str, bool]], word: list[int],
               tri: list[int], lang: str | None = None) -> tuple[list[int], list[int]]:
         """Keep only keyword hits that are strong: they match a quoted phrase of the query, or
@@ -398,19 +457,22 @@ class Searcher:
 
     # ---- merge
 
-    def _merge(self, vec: list[int], word: list[int], tri: list[int]) -> list[Row]:
+    def _merge(self, vec: list[int], word: list[int], tri: list[int],
+               subject: list[int] | None = None) -> list[Row]:
         rank_v = {c: i for i, c in enumerate(vec, 1)}
         rank_w = {c: i for i, c in enumerate(word, 1)}
         rank_t = {c: i for i, c in enumerate(tri, 1)}
         best = {c: min(rank_w.get(c, 10**9), rank_t.get(c, 10**9)) for c in rank_w.keys() | rank_t.keys()}
         order = sorted(best, key=lambda c: (best[c], rank_w.get(c, 10**9)))
         rank_k = {c: i for i, c in enumerate(order, 1)}
+        rank_s = {c: i for i, c in enumerate(subject or [], 1)}
         rows = []
-        for c in rank_v.keys() | rank_k.keys():
+        for c in rank_v.keys() | rank_k.keys() | rank_s.keys():
             score = sum(self.weights[name] / (RRF_K + r[c]) for name, r in
-                        (("vector", rank_v), ("keyword", rank_k)) if c in r)
+                        (("vector", rank_v), ("keyword", rank_k), ("subject", rank_s)) if c in r)
             rows.append(Row(c, score, {"vector": rank_v.get(c), "keyword": rank_k.get(c),
-                                       "word": rank_w.get(c), "trigram": rank_t.get(c)}))
+                                       "word": rank_w.get(c), "trigram": rank_t.get(c),
+                                       "subject": rank_s.get(c)}))
         rows.sort(key=lambda r: (-r.score, r.clip_id))
         return rows
 
@@ -449,7 +511,12 @@ class Searcher:
                 word, tri = [], []
             self.timings["keyword"] = time.perf_counter() - t
 
-            merged = self._merge(vec.ranked, word, tri)
+            t = time.perf_counter()
+            subject = (self._subject_ranking(con, subject_terms(query), lang)
+                       if "subject" in self.retrievers else [])
+            self.timings["subject"] = time.perf_counter() - t
+
+            merged = self._merge(vec.ranked, word, tri, subject)
             for r in merged:
                 r.similarity = vec.sim(r.clip_id)
             if not all_matches:
@@ -473,7 +540,8 @@ class Searcher:
         return self.keyword_mode == "quoted" and has_quoted_phrase(query)
 
     def _relevant(self, row: Row, best: float | None) -> bool:
-        if row.ranks["keyword"] is not None or row.similarity is None or best is None:
+        if row.ranks["keyword"] is not None or row.ranks.get("subject") is not None \
+                or row.similarity is None or best is None:
             return True
         return row.similarity >= self.min_similarity and row.similarity >= best - self.margin
 
@@ -516,7 +584,8 @@ class Searcher:
                 speech_lang=c["speech_lang"], text_lang=c["text_lang"],
                 has_duplicates=bool(dups.get(vid)), duplicates=dups.get(vid, []),
                 score=best.score, ranks=best.ranks, similarity=best.similarity,
-                translation=c["translation"], possible_duplicates=near.get(vid, []),
+                translation=c["translation"], subjects=subj.split_subjects(c["subjects"]),
+                possible_duplicates=near.get(vid, []),
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
                                       r.score, r.ranks, r.similarity) for r in rest[:MORE_MATCHES]],
                 more_total=len(rest)))
@@ -530,7 +599,7 @@ class Searcher:
             q = ",".join("?" * len(part))
             for r in con.execute(
                     "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
-                    "c.caption, c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
+                    "c.caption, c.subjects, c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
                     f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
                     "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0", part):
                 out[r["id"]] = r

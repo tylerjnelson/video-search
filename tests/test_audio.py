@@ -314,7 +314,7 @@ def test_backfill_audio_redoes_embed_but_not_captions(env, tmp_path, fake_embedd
     before_embed, before_caption = len(fake_embedder.calls), len(fake_captioner.calls)
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "translate 0, audio 1, caption 0, embed 1" in capsys.readouterr().out
+    assert "translate 0, audio 1, caption 0, subjects 0, embed 1" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("audio")
 
     assert (r.done, r.failed) == (1, 0) and sidecar(cfg, con).exists()

@@ -4,7 +4,7 @@ A local video semantic search and embedding project. Videos are split into clips
 
 Features:
 - Search by describing what happens in a video; put an exact phrase in quotes to also match words (names, handles, quoted lines).
-- Speech-to-text with language detection, English translation of non-English speech, OCR in many scripts, visual captions, sound tags and speech-rate notes.
+- Speech-to-text with language detection, English translation of non-English speech, OCR in many scripts, visual captions, main-subject lists (so a query like "cat" finds every clip with a cat), sound tags and speech-rate notes.
 - Resumable batch ingest with a file limit or a stop time; an upgrade command that redoes only the stages that changed.
 - Exact-duplicate and possible-duplicate (re-encoded or resized copy) detection.
 - Rescan that follows files you move or rename in Explorer.
@@ -88,7 +88,7 @@ On the command line: `videosearch search "query" [-n 20] [--lang xx] [--all] [--
 Each is also a button on the Ingest tab.
 - **Rescan** after moving, renaming or deleting library files in Explorer: `videosearch rescan [-v]`. It matches files by content, updates the database, marks files it cannot find as missing (hidden but kept, restored if you put the file back) and lists library files nothing points to. It never moves, renames or deletes a video. It does not ingest; move unindexed files to the inbox.
 - **Forget lost videos:** `videosearch forget-missing [--yes]`.
-- **Upgrade** after the pipeline changed (a newer version of this project): `videosearch upgrade [--limit N] [--until HH:MM] [-v]` redoes only the out-of-date stages (translate, audio, caption, embed) on library files. `videosearch status` shows how many files are out of date. Single stages: `videosearch translate`, `audio`, `caption` and `embed` (each with `[--limit N] [--until HH:MM] [-v]`).
+- **Upgrade** after the pipeline changed (a newer version of this project): `videosearch upgrade [--limit N] [--until HH:MM] [-v]` redoes only the out-of-date stages (translate, audio, caption, subjects, embed) on library files. `videosearch status` shows how many files are out of date. Single stages: `videosearch translate`, `audio`, `caption`, `subjects` and `embed` (each with `[--limit N] [--until HH:MM] [-v]`).
 - **Possible duplicates:** `videosearch neardup [--all] [-v]`. It runs by itself after an ingest or upgrade that embedded something; `--all` compares every video again.
 - **Regroup:** `videosearch regroup [--dry-run] [-v]` sorts library videos into one level of subfolders by similarity, so "Show in Explorer" lands in a small folder. It is fully automatic and also runs after an ingest, an upgrade and a rescan that found moved files. A video you move into a group folder yourself stays there; moving it back to `_unsorted` or the library folder hands it back to the program. Set `[groups] enabled = false` to turn it off.
 

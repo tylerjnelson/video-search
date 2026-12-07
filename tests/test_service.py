@@ -400,7 +400,7 @@ def test_status_counts_inbox_and_out_of_date(cfg, lib):
     assert s["library"]["clips"] == 3 and s["library"]["searchable_clips"] == 3
     # no stage records in this fixture: every stage is out of date for both videos
     assert s["out_of_date"] == {"translate": {"videos": 2}, "audio": {"videos": 2}, "caption": {"videos": 2},
-                                "embed": {"videos": 2, "clips": 3}, "videos": 2}
+                                "subjects": {"videos": 2}, "embed": {"videos": 2, "clips": 3}, "videos": 2}
     assert "missing" not in s
     assert s["model"] == {"loaded": False, "device": "cuda"}
     assert s["job"] == {"running": False, "kind": None, "stage": None, "external": False}
@@ -625,7 +625,7 @@ def test_real_ingest_job_then_searchable(cfg, media):
     s = client.get("/api/status").json()
     assert s["inbox"]["ready"] == 0 and s["library"]["videos"] == 1
     assert s["out_of_date"] == {"translate": {"videos": 0}, "audio": {"videos": 0}, "caption": {"videos": 0},
-                                "embed": {"videos": 0, "clips": 0}, "videos": 0}
+                                "subjects": {"videos": 0}, "embed": {"videos": 0, "clips": 0}, "videos": 0}
     listed = client.get("/api/jobs", params={"limit": 5}).json()["jobs"]
     assert listed[0]["kind"] == "ingest" and listed[0]["status"] == "done"
     assert listed[0]["counts"]["done"] == 1

@@ -40,6 +40,7 @@ data/
     ocr.json                 per keyframe OCR boxes, scripts found, text language
     audio.json               per clip: language, speech rate, loudness, sound tags, notes line
     captions.json            visual caption per clip, prompt, uncleaned model text
+    subjects.json            main subjects per clip (canonical), prompt, raw model replies
     embed.npy                float16 vectors, one row per clip index
     embed.json               model, revision, settings, frames used per clip
     thumbs/<clip_idx>.jpg    one thumbnail per clip
@@ -84,7 +85,8 @@ Every stage is required for a new file and recorded in `video_stages(video_id, s
 | 6 | `thumbs` (1) | `thumbs/<idx>.jpg`, `clips.thumb_path` | Middle frame, long side at most 480 px, made at ingest so results load at once. |
 | 7 | `audio` (3) | `audio.json` | Audio notes per clip (below). Needs `probe`, `transcribe`, `segment`. |
 | 8 | `caption` (2) | `captions.json`, `clips.caption` | Qwen3-VL-2B-Instruct, 8 evenly spaced frames per clip, greedy, up to 140 new tokens. The prompt asks for the people or characters, what they do, the setting, the type of footage, and a brief quote of meaningful on-screen text (no handles or watermarks). The model sees frames only, never the transcript or audio notes; a sentence naming its inputs is dropped. Needs only `segment`. |
-| 9 | `embed` (`2-<settings hash>`) | `embed.npy`, `embed.json`, `clip_vec` rows, `meta` entries | Section 5. Needs every stage above except `thumbs`. |
+| 9 | `subjects` (1) | `subjects.json`, `clips.subjects` | The same model, with the same 8 frames per clip, right after `caption` (one model load serves both stages). A short imperative prompt asks for at most 5 comma-separated plain common nouns (1 to 3 words), most prominent first: animals, kinds of people, characters, main objects, vehicles, and the kind of footage when it is a recognisable thing ("minecraft", "video game"); no mood, style, colour or camera words, no rooms or furniture. Greedy, up to 30 new tokens. `subjects.normalize_subjects` cleans the reply: lower case, no numbering or articles, singular, a small synonym map (kitten, tabby -> cat; puppy -> dog; guy -> man; kids -> child), duplicates and vague or over-long items dropped. Stored comma-separated in order. Not part of the embedding text, so redoing it redoes nothing else. Needs only `segment`. |
+| 10 | `embed` (`2-<settings hash>`) | `embed.npy`, `embed.json`, `clip_vec` rows, `meta` entries | Section 5. Needs every stage above except `thumbs`. |
 
 **Audio notes** (`audio.py`) turn cheap measurements into plain words: the spoken language name; speech rate from the Whisper word timestamps (slow / normal / fast / very fast, with per-language-family bands; no label for little speech); integrated loudness from ffmpeg `ebur128` (quiet / normal / loud); an "excited" flag from shout-like tags or loud/fast speech with a high momentary peak; "singing in <Language>" when the tagger hears sung vocals; and sound tags from an AudioSet tagger (AST, run on windows of up to 10 s) mapped from a curated label subset to plain words, with a higher threshold for alarm-like and one-off sounds. Example line: `fast, excited speech in <Language>; loud; laughter`. Normal rate or loudness is left out.
 
@@ -94,12 +96,12 @@ Every stage is required for a new file and recorded in `video_stages(video_id, s
 - A stage declares `needs`, the earlier stages whose output it builds on (`None` means every earlier stage). When a stage is redone, the markers of the later stages that need it are deleted, so they are redone too. Examples: a new translation, caption or audio version redoes `embed` and nothing else; `caption` needs only `segment`, so it never waits for audio or speech.
 - Each stage runs for one video inside one SQLite transaction together with its marker, so an interrupted run never leaves half-written state in the database. The next run continues from the markers; an interrupted file simply restarts its current stage.
 - `embed`'s version includes a hash of the model, preprocessing and text-format settings, so changing them marks every embedding out of date.
-- The stages that changed after files were already in the library (`translate`, `audio`, `caption`, `embed`) are **back-fillable**: they can be run on library files where they are missing or old. `videosearch upgrade` runs all out-of-date back-fillable stages in pipeline order (translate, audio, caption, embed) over the first N out-of-date files, loading each model once. A file where a stage fails skips its later stages and is retried on the next upgrade. The single-stage commands (`translate`, `audio`, `caption`, `embed`) redo one stage. Missing files (flagged by rescan) and duplicate records are skipped. `status` and `/api/status` report out-of-date counts per stage.
+- The stages that changed after files were already in the library (`translate`, `audio`, `caption`, `subjects`, `embed`) are **back-fillable**: they can be run on library files where they are missing or old. `videosearch upgrade` runs all out-of-date back-fillable stages in pipeline order (translate, audio, caption, subjects, embed) over the first N out-of-date files, loading each model once. A file where a stage fails skips its later stages and is retried on the next upgrade. The single-stage commands (`translate`, `audio`, `caption`, `subjects`, `embed`) redo one stage; an existing library gets subjects with `videosearch upgrade` or `videosearch subjects`. Missing files (flagged by rescan) and duplicate records are skipped. `status` and `/api/status` report out-of-date counts per stage.
 - After an upgrade or an `embed` back-fill that embedded something, possible-duplicate detection and regrouping run, as after an ingest.
 
 ### 3.4 Job lock, limits and stopping
 
-- **Job lock.** One job at a time across processes: an `flock` on `<data>/job.lock` (`joblock.py`). The holder writes its kind and pid only for messages. The OS drops the lock if the holder dies. Every command that changes the index (`ingest`, `upgrade`, `translate`, `audio`, `caption`, `embed`, `neardup`, `rescan`, `regroup`, `forget-missing`, `experiment ...`) and every service job takes it. A second one fails with exit code 3 on the command line and HTTP 409 on the API.
+- **Job lock.** One job at a time across processes: an `flock` on `<data>/job.lock` (`joblock.py`). The holder writes its kind and pid only for messages. The OS drops the lock if the holder dies. Every command that changes the index (`ingest`, `upgrade`, `translate`, `audio`, `caption`, `subjects`, `embed`, `neardup`, `rescan`, `regroup`, `forget-missing`, `experiment ...`) and every service job takes it. A second one fails with exit code 3 on the command line and HTTP 409 on the API.
 - **`--limit N`** caps the number of files in a run. **`--until HH:MM`** stops at the next occurrence of that local time. Both are checked before each file at each stage, so a run stops at the end of a file's current stage, not mid-file; a single very long file can therefore overrun the time by the length of one stage.
 - **Stop.** The first Ctrl-C (or `POST /api/jobs/stop`) sets a stop flag with the same effect; a second Ctrl-C aborts at once. A stopped run leaves files that finished every stage moved to the library and the rest in the inbox with their markers; the job status is `stopped`. ffmpeg and ffprobe run in their own process group so a terminal Ctrl-C does not kill a decode and fail the file.
 - **Job records.** Each ingest, back-fill and upgrade writes a `jobs` row (kind, times, status `running | done | stopped | failed`, counts as JSON, error).
@@ -138,14 +140,14 @@ Every stage is required for a new file and recorded in `video_stages(video_id, s
 
 ## 6. The index (SQLite)
 
-`db.py`; the file is opened with WAL, foreign keys on, sqlite-vec loaded. `PRAGMA user_version` holds the schema version and `MIGRATIONS` is an ordered list of SQL scripts, each applied in its own transaction on connect. A database newer than the program is refused. Current version: 6.
+`db.py`; the file is opened with WAL, foreign keys on, sqlite-vec loaded. `PRAGMA user_version` holds the schema version and `MIGRATIONS` is an ordered list of SQL scripts, each applied in its own transaction on connect. A database newer than the program is refused. Current version: 7.
 
 | Table | Purpose |
 |---|---|
 | `videos` | One row per file: `sha256`, unique `path` (current location), `orig_name` (name at arrival), size, mtime, duration, fps, resolution, codecs, `speech_lang(+prob)`, `speech_langs` (unused), `text_lang`, `status` (`pending | processing | done | failed | duplicate`), `duplicate_of`, `pipeline_version`, `error`, `missing` (file not found by the last rescan; index kept), `group_locked` (the user moved it into a group folder), timestamps. |
-| `clips` | One row per clip: `video_id`, `idx`, `start_s`, `end_s`, `transcript`, `translation`, `ocr_text`, `caption`, `thumb_path`. |
+| `clips` | One row per clip: `video_id`, `idx`, `start_s`, `end_s`, `transcript`, `translation`, `ocr_text`, `caption`, `subjects`, `thumb_path`. |
 | `video_stages` | Per-stage done markers `(video_id, stage, version)`. |
-| `clips_fts` | FTS5 (`unicode61 remove_diacritics 2`) over transcript, OCR text, caption and file name; rowid is the clip id. |
+| `clips_fts` | FTS5 (`unicode61 remove_diacritics 2`) over transcript, OCR text, caption, subjects and file name; rowid is the clip id. |
 | `clips_fts_tri` | The same columns with the `trigram` tokenizer, so CJK text without spaces and substrings are keyword-searchable. |
 | `clip_vec` | sqlite-vec `vec0` table, one `float[2048]` per clip. |
 | `near_duplicates` | Possible-duplicate pairs `(video_a < video_b, score, status flagged | dismissed, found_at)`, unique per pair. |
@@ -154,24 +156,25 @@ Every stage is required for a new file and recorded in `video_stages(video_id, s
 | `jobs` | One row per ingest, back-fill or upgrade. |
 | `meta` | Key-value: embedding model, revision, dimension, instructions, settings. |
 
-There is no table for groups: the folder on disk is the group. Triggers keep both FTS tables in step with `clips` (insert, update of transcript/OCR/caption, delete) and with the file name (`videos.orig_name` update), and delete a clip's vector with the clip. The translation is not in the FTS tables. Migrations so far: core tables; keyword indexes and vectors; `clips.translation`; `videos.missing`; near-duplicate tables; `group_locked` and `group_moves`.
+There is no table for groups: the folder on disk is the group. Triggers keep both FTS tables in step with `clips` (insert, update of transcript/OCR/caption/subjects, delete) and with the file name (`videos.orig_name` update), and delete a clip's vector with the clip. The translation is not in the FTS tables. Migrations so far: core tables; keyword indexes and vectors; `clips.translation`; `videos.missing`; near-duplicate tables; `group_locked` and `group_moves`; `clips.subjects` (the FTS tables and triggers are rebuilt with a subjects column).
 
 ## 7. Search
 
 `search.Searcher` lives as long as the service. It holds all clip vectors of searchable videos in RAM (float16; `status='done'`, not a duplicate record, not missing) and loads the query embedder lazily on a chosen device (`cuda` or `cpu`); it can unload the model (the matrix stays) and unloads it after `idle_unload_minutes` without queries.
 
-**Meaning first.** Most searches describe what happens in a video, so the default search uses the vector retriever alone:
+**Meaning first.** Most searches describe what happens in a video, so the default search uses the vector retriever alone, plus the always-on subject retriever (step 4):
 1. The query is embedded with the query instruction and compared with every clip vector (chunked matrix product, float32 maths), keeping the top 100.
 2. **Keyword retriever** (`[search] keyword_mode`: `quoted` (default), `always`, `never`). In `quoted` mode it takes part only when the query contains a `"quoted phrase"` with at least one letter or digit. It runs FTS5 BM25 over `clips_fts` and, for terms of 3 or more characters, over `clips_fts_tri`, top 100 each; a clip's keyword rank is the better of its two ranks. The MATCH expression is built only from quoted tokens, so typed text never reaches FTS5 as syntax. Terms are OR-ed; common English function words are dropped when other terms remain; a quoted phrase stays a phrase.
 3. **Keyword gate.** A keyword hit takes part only if the clip matches a quoted phrase, or covers enough distinct content terms (all of them for 1 or 2 terms, at least half, rounded up, for 3 or more). Coverage is counted per clip over both indexes and all text columns, but only over the top 100 BM25 hits per index.
-4. **Fusion.** Reciprocal rank fusion with k = 60 and weights vector 1.0, keyword 0.5 (`[search] keyword_weight`). Without keyword hits the order is the vector order.
-5. **Relevance cutoff.** Raw cosine similarity is kept per clip. A clip without a keyword hit is dropped when its cosine is below `min_similarity` (0.30) or more than `similarity_margin` (0.12) below the best cosine for the query. A query matching nothing therefore returns nothing. `all_matches` (`--all`, `all=1`, "Show weaker matches") switches the cutoff off. The number of dropped clips is returned as `hidden`.
-6. **Optional rerank hook.** `Searcher.reranker` can reorder the fused rows; it is off and nothing is wired to it.
-7. **Group by video.** The best clip gives the video its rank; up to 10 other matching clips are attached as "more matches" (`more_total` counts all). A language filter (speech or on-screen text language) applies before truncation.
-8. **Duplicates.** A duplicate record never appears; its original does, with `has_duplicates` and the copies' paths. Videos flagged as possible duplicates carry those pairs too.
-9. **Snippets.** With a keyword hit: FTS5 `snippet()` with the matched terms wrapped in `«»` (the page escapes the text before highlighting). Otherwise the first about 200 characters of the clip's caption, transcript or on-screen text.
+4. **Subject retriever** (always on, independent of `keyword_mode`). The query's content words and two-word phrases of neighbouring content words are canonicalised with `subjects.canonical` ("kittens" -> "cat"; filler such as "video" and function words are skipped). Clips whose `clips.subjects` list holds one of the terms are ranked by the number of matched terms, then by the position of the matched subject in the clip's list (first subject strongest). A subject equals the term exactly, or is a longer phrase ending in it ("black cat" for "cat"); there is no substring match. Up to 2000 hits, language filter and visibility rules as for the other retrievers.
+5. **Fusion.** Reciprocal rank fusion with k = 60 and weights vector 1.0, keyword 0.5 (`[search] keyword_weight`), subject 0.8 (`DEFAULT_WEIGHTS`, not configurable). Without keyword or subject hits the order is the vector order.
+6. **Relevance cutoff.** Raw cosine similarity is kept per clip. A clip without a keyword hit or a subject hit is dropped when its cosine is below `min_similarity` (0.30) or more than `similarity_margin` (0.12) below the best cosine for the query. A query matching nothing therefore returns nothing, and a query such as "cat" returns every clip whose subjects include cat. `all_matches` (`--all`, `all=1`, "Show weaker matches") switches the cutoff off. The number of dropped clips is returned as `hidden`.
+7. **Optional rerank hook.** `Searcher.reranker` can reorder the fused rows; it is off and nothing is wired to it.
+8. **Group by video.** The best clip gives the video its rank; up to 10 other matching clips are attached as "more matches" (`more_total` counts all). A language filter (speech or on-screen text language) applies before truncation.
+9. **Duplicates.** A duplicate record never appears; its original does, with `has_duplicates` and the copies' paths. Videos flagged as possible duplicates carry those pairs too.
+10. **Snippets.** With a keyword hit: FTS5 `snippet()` with the matched terms wrapped in `«»` (the page escapes the text before highlighting). Otherwise the first about 200 characters of the clip's caption, transcript or on-screen text.
 
-Results carry thumbnail, file name, path, matched range, caption, snippet, languages, translation, similarity, fused score and per-retriever ranks, and timings.
+Results carry thumbnail, file name, path, matched range, caption, subjects (of the best clip; shown as small tags), snippet, languages, translation, similarity, fused score and per-retriever ranks, and timings.
 
 While a job runs the service moves the query embedder to the CPU so queries do not compete with the job's models, and moves it back and reloads the index when the job ends.
 
@@ -188,7 +191,7 @@ While a job runs the service moves the query embedder to the CPU so queries do n
 - `GET /api/failed` files in `<inbox>/_failed`, each with `id`, `file_name`, `path`, `windows_path`, `video_id` (null when no row exists), `stage`, `failed_at`, a one-line `reason` (exception type and message) and the `.log` text as `log` (capped). The file in `_failed` is the source of truth: a `failed` row whose file is no longer there (put back for a retry) is not listed, and a file with no row (registration failed before one existed) is listed from its `.log` alone. `POST /api/failed/{id}/explorer` shows such a file in Explorer; `id` is a hash of the file name and is resolved against the folder listing, so the client never supplies a path.
 
 **Jobs** (one at a time; 409 when busy, including when a command-line run holds the lock)
-- `POST /api/ingest`, `/api/upgrade` (`{limit, until: "HH:MM"}`), `/api/backfill` (`{stage: embed | caption | audio | translate, limit, until}`), `/api/rescan`, `/api/neardup` (optional `{all}`), `/api/regroup` (409 if `[groups] enabled` is false).
+- `POST /api/ingest`, `/api/upgrade` (`{limit, until: "HH:MM"}`), `/api/backfill` (`{stage: embed | caption | subjects | audio | translate, limit, until}`), `/api/rescan`, `/api/neardup` (optional `{all}`), `/api/regroup` (409 if `[groups] enabled` is false).
 - `POST /api/jobs/stop`, `GET /api/jobs/current` (kind, stage, files done and total, current file, report), `GET /api/jobs?limit=`.
 - Request bodies reject unknown fields. Rescan, near-duplicate and regroup jobs touch only the database (and, for regroup, library folders) and do not move the query model to the CPU.
 
@@ -269,7 +272,8 @@ Steps repeat in memory (at most 4 rounds) until nothing changes, then files move
 | `ocr.py` | Keyframe OCR, per-script re-reads, text language ID. |
 | `frames.py` | ffmpeg frame decoding and thumbnails. |
 | `audio.py` | Audio notes (language, rate, loudness, sound tags). |
-| `caption.py` | Visual captioner (Qwen3-VL-2B-Instruct), prompt and cleaning; experiment helpers. |
+| `caption.py` | Visual captioner (Qwen3-VL-2B-Instruct), caption and subjects prompts, cleaning; experiment helpers. |
+| `subjects.py` | Normaliser for clip subjects (`normalize_subjects`, `canonical`), shared by the stage and the search. |
 | `embed.py` | Clip embedder, embedding text, vector storage and rebuild. |
 | `search.py` | `Searcher`: in-RAM vectors, keyword retriever, gate, fusion, cutoff, grouping by video, snippets. |
 | `service.py` | FastAPI app, job manager, security checks, media and open endpoints. |
@@ -286,4 +290,4 @@ Steps repeat in memory (at most 4 rounds) until nothing changes, then files move
 
 ## 14. Tests
 
-`tests/` (pytest; `uv run pytest -q`) runs without a GPU, model downloads or the network: models, process runners, Windows folder lookups and the program launcher are injected as fakes, and the shared test config turns grouping off so tests use a flat library. Files follow the modules: `test_config`, `test_db` (migrations, triggers), `test_ingest` and `test_stop` (stage order, resume, duplicates, failures, stop and limits), `test_upgrade` (out-of-date detection and back-fill order), `test_segment`, `test_transcribe`, `test_ocr`, `test_audio`, `test_caption`, `test_embed`, `test_search` (retrievers, gate, cutoff, grouping), `test_eval`, `test_experiment`, `test_service` (API, security checks, jobs, launches), `test_rescan`, `test_neardup`, `test_manage`, `test_groups`, `test_shortcut`, `test_autostart`. `tests/web_util_check.js` checks the page's pure helpers with Node.
+`tests/` (pytest; `uv run pytest -q`) runs without a GPU, model downloads or the network: models, process runners, Windows folder lookups and the program launcher are injected as fakes, and the shared test config turns grouping off so tests use a flat library. Files follow the modules: `test_config`, `test_db` (migrations, triggers), `test_ingest` and `test_stop` (stage order, resume, duplicates, failures, stop and limits), `test_upgrade` (out-of-date detection and back-fill order), `test_segment`, `test_transcribe`, `test_ocr`, `test_audio`, `test_caption`, `test_subjects` (normaliser, migration, stage and back-fill, subject retriever), `test_embed`, `test_search` (retrievers, gate, cutoff, grouping), `test_eval`, `test_experiment`, `test_service` (API, security checks, jobs, launches), `test_rescan`, `test_neardup`, `test_manage`, `test_groups`, `test_shortcut`, `test_autostart`. `tests/web_util_check.js` checks the page's pure helpers with Node.

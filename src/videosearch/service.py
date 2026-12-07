@@ -117,7 +117,7 @@ class JobManager:
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None,
               full: bool = False) -> dict:
-        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "subjects", "audio" or "translate"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
@@ -256,7 +256,7 @@ class NearDupOptions(BaseModel):
 
 
 class BackfillOptions(_Options):
-    stage: Literal["embed", "caption", "audio", "translate"]
+    stage: Literal["embed", "caption", "subjects", "audio", "translate"]
 
 
 # --------------------------------------------------------------------------- app
@@ -678,6 +678,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             "out_of_date": {"translate": {"videos": len(stale.get("translate", []))},
                             "audio": {"videos": len(stale.get("audio", []))},
                             "caption": {"videos": len(stale.get("caption", []))},
+                            "subjects": {"videos": len(stale.get("subjects", []))},
                             "embed": {"videos": len(embed_ids), "clips": clips_no_vec},
                             "videos": len(every)},
             "model": {"loaded": searcher.loaded, "device": searcher.device},

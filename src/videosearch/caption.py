@@ -34,6 +34,27 @@ VISUAL_PROMPT = (
 PROMPT = VISUAL_PROMPT
 MAX_NEW_TOKENS = VISUAL_MAX_NEW_TOKENS
 
+# The subjects stage: the same model and frames, one short list of the main things in the clip
+# (normalised by `subjects.normalize_subjects`). Short imperative rules, greedy decoding.
+SUBJECTS_MAX_NEW_TOKENS = 30
+SUBJECTS_PROMPT = (
+    "List the main subjects of this video clip, most prominent first.\n"
+    "Rules:\n"
+    "- Reply with one line of 1 to 5 different items separated by commas. No numbering, no "
+    "other text.\n"
+    "- Each item is a short plain common noun or noun phrase of 1-3 words.\n"
+    "- Name only what the clip is mainly about, such as an animal, a kind of person, a "
+    "character, a main object or a vehicle. Skip rooms, floors, walls, sky, furniture, "
+    "clothing and body parts.\n"
+    "- When the footage is a recognisable kind of thing, name it: \"minecraft\", "
+    "\"video game\", \"anime character\".\n"
+    "- No adjectives about mood, style, feelings, camera work or colours. No words like "
+    "\"background\".\n"
+    "- Only list what you clearly see. Never guess.\n"
+    "- Use the simplest common word: \"cat\", not \"kitten\" or \"tabby\"; \"dog\", not "
+    "\"golden retriever\"; \"man\", not \"gentleman\"."
+)
+
 
 # --------------------------------------------------------------------------- rich caption
 
@@ -356,3 +377,9 @@ def caption_clip(captioner, path: Path, start: float, end: float, prompt: str | 
         return captioner.caption(images, len(images) / (end - start))
     return captioner.caption(images, len(images) / (end - start), prompt=prompt,
                              max_new_tokens=max_new_tokens)
+
+
+def subjects_clip(captioner, path: Path, start: float, end: float) -> str:
+    """The model's raw subjects reply for one clip (same frames as the caption)."""
+    return caption_clip(captioner, path, start, end, prompt=SUBJECTS_PROMPT,
+                        max_new_tokens=SUBJECTS_MAX_NEW_TOKENS)

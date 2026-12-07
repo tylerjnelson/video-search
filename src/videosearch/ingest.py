@@ -1,13 +1,14 @@
 """Ingest runner: register inbox files, run stages, move files out of the inbox.
 
 A run is stage-major: every stage processes the whole batch before the next
-stage starts, so each model is loaded once per batch. Each finished stage is
+stage starts, so each model is loaded once per batch (the subjects stage reuses the captioner
+loaded for the caption stage). Each finished stage is
 recorded in `video_stages`, so an interrupted run resumes where it stopped.
 Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (translate, audio, caption, embed) can be back-filled on files
+changed after files were ingested (translate, audio, caption, subjects, embed) can be back-filled on files
 already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
@@ -32,7 +33,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, caption, db, embed, frames, groups, neardup, ocr, segment, transcribe
+from . import audio, caption, db, embed, frames, groups, neardup, ocr, segment, subjects, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -75,6 +76,9 @@ class Stage:
     # Stages whose output this one builds on; redoing any of them redoes this stage.
     # None means every earlier stage.
     needs: tuple[str, ...] | None = None
+    # Stages with the same group share one loaded model: the runner keeps it loaded from one
+    # stage to the next instead of unloading and loading it again.
+    model_group: str | None = None
 
     def load(self) -> None:  # e.g. load a model onto the GPU
         pass
@@ -336,6 +340,22 @@ class AudioStage(Stage):
         log.debug("audio %s: %d clip(s)", video.path.name, len(clips))
 
 
+class _SharedModel:
+    """A model that two stages use one after the other (caption and subjects)."""
+
+    def __init__(self) -> None:
+        self.model = None
+
+    def get(self, factory):
+        if self.model is None:
+            self.model = factory()
+        return self.model
+
+    def free(self) -> None:
+        self.model = None
+        _free_gpu()
+
+
 class CaptionStage(Stage):
     """Visual caption per clip; writes `captions.json` and `clips.caption`.
 
@@ -347,17 +367,19 @@ class CaptionStage(Stage):
     version = "2"  # 2: visual prompt (people, actions, setting, footage type, quoted on-screen text)
     backfillable = True
     needs = ("segment",)  # frames only: no transcript, on-screen text or audio notes
+    model_group = "captioner"
 
-    def __init__(self, model_factory=None):
+    def __init__(self, model_factory=None, shared: _SharedModel | None = None):
         self._factory = model_factory
+        self._shared = shared or _SharedModel()
         self.model = None
 
     def load(self) -> None:
-        self.model = (self._factory or caption.load_model)()
+        self.model = self._shared.get(self._factory or caption.load_model)
 
     def unload(self) -> None:
         self.model = None
-        _free_gpu()
+        self._shared.free()
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         captions, raw = {}, {}
@@ -376,6 +398,51 @@ class CaptionStage(Stage):
             [(text, video.id, int(idx)) for idx, text in captions.items()],
         )
         log.debug("caption %s: %d clip(s)", video.path.name, len(captions))
+
+
+class SubjectsStage(Stage):
+    """The main subjects of each clip; writes `subjects.json` and `clips.subjects`.
+
+    The captioner model lists the subjects from the same frames as the caption; the reply is
+    normalised by `subjects.normalize_subjects`. They feed the keyword indexes and the search's
+    subject retriever, not the embedding text, so redoing this stage redoes nothing else.
+    """
+
+    name = "subjects"
+    version = "1"
+    backfillable = True
+    needs = ("segment",)
+    model_group = "captioner"
+
+    def __init__(self, model_factory=None, shared: _SharedModel | None = None):
+        self._factory = model_factory
+        self._shared = shared or _SharedModel()
+        self.model = None
+
+    def load(self) -> None:
+        self.model = self._shared.get(self._factory or caption.load_model)
+
+    def unload(self) -> None:
+        self.model = None
+        self._shared.free()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        found, raw = {}, {}
+        for idx, start, end in _clips(con, video.id):
+            text = caption.subjects_clip(self.model, video.path, start, end)
+            raw[str(idx)] = text
+            found[str(idx)] = subjects.normalize_subjects(text)
+        write_json(video.sidecars / "subjects.json", {
+            "version": self.version, "model": caption.MODEL, "frames": caption.FRAMES,
+            "frame_max_side": caption.FRAME_MAX_SIDE,
+            "max_new_tokens": caption.SUBJECTS_MAX_NEW_TOKENS,
+            "prompt": caption.SUBJECTS_PROMPT, "clips": found, "raw": raw,
+        })
+        con.executemany(
+            "UPDATE clips SET subjects=? WHERE video_id=? AND idx=?",
+            [(subjects.join_subjects(v), video.id, int(idx)) for idx, v in found.items()],
+        )
+        log.debug("subjects %s: %d clip(s)", video.path.name, len(found))
 
 
 class EmbedStage(Stage):
@@ -436,8 +503,10 @@ def default_stages() -> list[Stage]:
     # Translation, OCR, thumbnails, audio notes, captions and embeddings work per clip, so they
     # run after segmentation. The embedding text holds the translation, caption and audio notes,
     # so it comes last.
+    # Subjects follow the captions so the captioner model stays loaded for both.
+    shared = _SharedModel()
     return [ProbeStage(), TranscribeStage(), SegmentStage(), TranslateStage(), OcrStage(), ThumbStage(),
-            AudioStage(), CaptionStage(), EmbedStage()]
+            AudioStage(), CaptionStage(shared=shared), SubjectsStage(shared=shared), EmbedStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -565,6 +634,7 @@ class Ingest:
         self.stop = stop or StopSignal()
         self.progress = progress  # called with {stage, done, total, file} as the run advances
         self.version = pipeline_version(self.stages)
+        self._held: Stage | None = None   # a loaded stage whose model the next stage may reuse
 
     def _report(self, stage: str, done: int, total: int, file: str | None = None) -> None:
         """Tell the progress callback (if any) where the run is; its errors never stop a run."""
@@ -746,6 +816,27 @@ class Ingest:
 
     # -- main loop ----------------------------------------------------------
 
+    def _load(self, stage: Stage) -> None:
+        """Load `stage`'s model; a model kept from the stage before is reused when it is the
+        same one (same `model_group`) and freed first otherwise."""
+        if self._held is not None and (stage.model_group is None
+                                       or stage.model_group != self._held.model_group):
+            self._release_held()
+        stage.load()
+
+    def _unload(self, stage: Stage) -> None:
+        """Free `stage`'s model, unless a stage of the same group may follow: that one then
+        reuses it (it is freed by the next `_load` of another group or by `_release_held`)."""
+        if stage.model_group is None:
+            stage.unload()
+        else:
+            self._held = stage
+
+    def _release_held(self) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            held.unload()
+
     def _stage_done(self, video: Video, stage: Stage) -> bool:
         row = self.con.execute(
             "SELECT version FROM video_stages WHERE video_id=? AND stage=?", (video.id, stage.name)
@@ -818,7 +909,7 @@ class Ingest:
                     continue
                 log.info("stage %s: %d file(s)", stage.name, len(todo))
                 self._report(stage.name, 0, len(todo))
-                stage.load()
+                self._load(stage)
                 try:
                     for i, video in enumerate(todo):
                         if self._stopping(result):
@@ -832,7 +923,7 @@ class Ingest:
                             batch.remove(video)
                     self._report(stage.name, len(todo), len(todo))
                 finally:
-                    stage.unload()
+                    self._unload(stage)
 
             for video in batch:
                 if not all(self._stage_done(video, s) for s in self.stages):  # stopped part-way
@@ -855,6 +946,7 @@ class Ingest:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
             raise
         finally:
+            self._release_held()
             if con.in_transaction:
                 con.execute("ROLLBACK")
             con.execute(
@@ -898,7 +990,7 @@ class Ingest:
         if present:
             log.info("stage %s: %d file(s)", stage.name, len(present))
             self._report(stage.name, 0, len(present))
-            stage.load()
+            self._load(stage)
             try:
                 for i, video in enumerate(present):
                     if self._stopping(result):
@@ -918,7 +1010,7 @@ class Ingest:
                     failed_ids.add(video.id)
                 self._report(stage.name, len(present), len(present))
             finally:
-                stage.unload()
+                self._unload(stage)
         return ran
 
     def _near_duplicates(self) -> int:
@@ -938,6 +1030,7 @@ class Ingest:
         return r.moved if r is not None else 0
 
     def _finish_job(self, job_id: int, result, status: str, error: str | None) -> None:
+        self._release_held()
         if self.con.in_transaction:
             self.con.execute("ROLLBACK")
         self.con.execute(
@@ -978,7 +1071,7 @@ class Ingest:
 
     def upgrade(self, limit: int | None = None) -> UpgradeResult:
         """Bring library files up to date: run every out-of-date back-fillable stage, in
-        pipeline order (translate, audio, caption, embed), on the first `limit` out-of-date files.
+        pipeline order (translate, audio, caption, subjects, embed), on the first `limit` out-of-date files.
 
         Each model loads once per stage. A file where a stage failed skips its later stages
         (they would build on stale output) and is tried again on the next upgrade."""

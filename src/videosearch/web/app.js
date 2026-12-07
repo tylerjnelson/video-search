@@ -271,6 +271,11 @@
       if (r.snippet) body.appendChild(highlightEl("p", "snippet", r.snippet));
     }
     if (r.translation) body.appendChild(h("p", { class: "translation muted small" }, "English: " + r.translation));
+    if (r.subjects && r.subjects.length) {
+      var tags = h("p", { class: "subject-tags" });
+      r.subjects.forEach(function (t) { tags.appendChild(h("span", { class: "subject-tag" }, t)); });
+      body.appendChild(tags);
+    }
 
     var more = r.more_matches || [];
     if (r.more_total > 0 || more.length) {

@@ -57,6 +57,9 @@ input, select { background: var(--panel); border: 1px solid var(--border); borde
 .title { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; margin-bottom: .2rem; }
 .fname { font-weight: 650; overflow-wrap: anywhere; }
 .time { font-variant-numeric: tabular-nums; color: var(--muted); }
+.subject-tags { margin: .3rem 0 0; display: flex; flex-wrap: wrap; gap: .25rem; }
+.subject-tag { font-size: .75rem; padding: .05rem .5rem; border-radius: 999px;
+  border: 1px solid var(--border, currentColor); color: var(--muted); }
 .caption { margin: .2rem 0; color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
 .snippet { margin: .2rem 0; overflow-wrap: anywhere; }
 .translation { margin: .2rem 0; overflow-wrap: anywhere; }

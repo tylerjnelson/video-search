@@ -119,13 +119,13 @@ def test_stage_order_needs_and_versions():
     stages = default_stages()
     names = [s.name for s in stages]
     assert names == ["probe", "transcribe", "segment", "translate", "ocr", "thumbs", "audio", "caption",
-                     "embed"]
+                     "subjects", "embed"]
     by = {s.name: s for s in stages}
     assert by["caption"].needs == ("segment",)                     # frames only
     assert by["embed"].needs == ("probe", "transcribe", "segment", "translate", "ocr", "audio", "caption")
     assert by["translate"].needs == ("transcribe", "segment")
     assert by["audio"].needs == ("probe", "transcribe", "segment")
-    assert [n for n in names if by[n].backfillable] == ["translate", "audio", "caption", "embed"]
+    assert [n for n in names if by[n].backfillable] == ["translate", "audio", "caption", "subjects", "embed"]
     # every stage is required and in pipeline_version
     for s in stages:
         others = [o for o in stages if o is not s]
@@ -354,7 +354,7 @@ def test_backfill_embeddings_and_status(env, tmp_path, fake_embedder, config_fil
 
     assert main(["-c", str(config_file), "status"]) == 0
     out = capsys.readouterr().out
-    assert "out of date (videos): translate 0, audio 0, caption 0, embed 2; 2 file(s) in all" in out
+    assert "out of date (videos): translate 0, audio 0, caption 0, subjects 0, embed 2; 2 file(s) in all" in out
     assert "clips without a vector: 2" in out
 
     assert main(["-c", str(config_file), "embed", "--limit", "1"]) == 0
