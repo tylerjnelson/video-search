@@ -239,7 +239,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                port: int | None = None, idle_check_seconds: float = 30.0,
                inbox_cache_seconds: float = 3.0) -> FastAPI:
     port = cfg.search.port if port is None else port
-    searcher = searcher or Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    searcher = searcher or Searcher.from_config(cfg)
     launcher = launcher or Launcher()
     jobs = JobManager(cfg, searcher, ingest_factory)
     allowed_hosts = {f"{name}:{port}" for name in LOOPBACK_NAMES}
@@ -309,8 +309,9 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     # ---- search
 
     @app.get("/api/search")
-    def api_search(q: str = "", n: int = Query(20, ge=1, le=100), lang: str | None = None):
-        results = searcher.search(q, limit=n, lang=lang)
+    def api_search(q: str = "", n: int = Query(20, ge=1, le=100), lang: str | None = None,
+                   all: bool = False):
+        results = searcher.search(q, limit=n, lang=lang, all_matches=all)
         out = []
         for r in results:
             d = r.to_dict()
@@ -321,7 +322,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             out.append(d)
         timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
         return {"query": q, "lang": lang, "device": searcher.device, "timings_ms": timings,
-                "results": out}
+                "all": all, "hidden": searcher.hidden, "results": out}
 
     @app.get("/api/languages")
     def api_languages():

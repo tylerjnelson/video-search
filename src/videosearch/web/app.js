@@ -250,7 +250,9 @@
       meta.appendChild(h("span", { class: "badge badge-dup", title: "Exact copies: " + names },
         "Duplicate ×" + (r.duplicates || []).length));
     }
-    meta.appendChild(h("span", { class: "score", title: "Fused rank score" }, Number(r.score).toFixed(4)));
+    var sim = r.similarity == null ? "match –" : "match " + Number(r.similarity).toFixed(2);
+    meta.appendChild(h("span", { class: "score", title: "Cosine similarity of the query and this clip (rank score " +
+      Number(r.score).toFixed(4) + ")" }, sim));
 
     var body = h("div", { class: "body" }, title, meta);
     // A snippet cut from the caption would repeat it: show the caption once, highlighted.
@@ -294,7 +296,16 @@
 
   function currentParams() {
     var p = new URLSearchParams(location.search);
-    return { q: p.get("q") || "", lang: p.get("lang") || "", n: p.get("n") || "20" };
+    return { q: p.get("q") || "", lang: p.get("lang") || "", n: p.get("n") || "20", all: p.get("all") === "1" };
+  }
+
+  // Re-run the current search with the relevance cutoff off (or back on).
+  function setAll(on) {
+    var p = new URLSearchParams(location.search);
+    if (on) p.set("all", "1"); else p.delete("all");
+    var qs = p.toString();
+    history.pushState(null, "", location.pathname + (qs ? "?" + qs : ""));
+    runSearch(false);
   }
 
   function syncForm(p) {
@@ -308,7 +319,7 @@
 
   function runSearch(force) {
     var p = currentParams();
-    var key = [p.q, p.lang, p.n].join("\u0000");
+    var key = [p.q, p.lang, p.n, p.all].join("\u0000");
     if (!force && key === lastKey) return;
     lastKey = key;
     var info = $("search-info"), out = $("results");
@@ -322,6 +333,7 @@
     info.textContent = "Searching…";
     var qs = new URLSearchParams({ q: p.q, n: p.n });
     if (p.lang) qs.set("lang", p.lang);
+    if (p.all) qs.set("all", "1");
     api("/api/search?" + qs.toString()).then(function (data) {
       if (seq !== searchSeq) return;
       if (activePreview) activePreview.stop();
@@ -330,8 +342,18 @@
       info.textContent = res.length
         ? res.length + " video" + (res.length === 1 ? "" : "s") + " · " +
           Math.round((data.timings_ms && data.timings_ms.total) || 0) + " ms (" + data.device + ")"
-        : "No matches.";
+        : (p.all || !data.hidden ? "No matches." : "No good matches.");
       res.forEach(function (r) { out.appendChild(renderResult(r)); });
+      if (!p.all && data.hidden) {
+        out.appendChild(h("p", { class: "empty" },
+          res.length ? "Weaker matches are hidden. " : "Nothing matched well. ",
+          h("a", { href: "#", class: "weaker", onclick: function (ev) { ev.preventDefault(); setAll(true); } },
+            "Show weaker matches")));
+      } else if (p.all && res.length) {
+        out.appendChild(h("p", { class: "empty" }, "Showing weaker matches too. ",
+          h("a", { href: "#", class: "weaker", onclick: function (ev) { ev.preventDefault(); setAll(false); } },
+            "Hide them")));
+      }
     }, function (e) {
       if (seq !== searchSeq) return;
       clear(out);

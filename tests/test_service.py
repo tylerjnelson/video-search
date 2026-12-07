@@ -88,7 +88,19 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     assert "«quick brown fox»" in top["snippet"] or "«quick»" in top["snippet"]
     assert top["has_duplicates"] and top["duplicates"][0]["file_name"] == "a_copy.mp4"
     assert str(cfg.folders.sidecars) not in r.text
-    assert top["more_total"] == 1
+    assert top["more_total"] == 0                               # the other clip is a weak match
+    assert top["similarity"] is not None and body["all"] is False
+    weak = client.get("/api/search", params={"q": "quick brown fox", "all": 1}).json()
+    assert weak["all"] is True and weak["results"][0]["more_total"] == 1
+
+
+def test_search_cutoff_empty_shape_and_all_param(cfg, lib):
+    client, _ = make_client(cfg)
+    body = client.get("/api/search", params={"q": "nothing like this"}).json()
+    assert body["results"] == [] and body["all"] is False and body["hidden"] == 3
+    assert set(body) >= {"query", "lang", "device", "timings_ms", "all", "hidden", "results"}
+    body = client.get("/api/search", params={"q": "nothing like this", "all": 1}).json()
+    assert body["all"] is True and body["hidden"] == 0 and len(body["results"]) == 2
 
 
 def test_search_language_filter_empty_query_and_limits(cfg, lib):

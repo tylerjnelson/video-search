@@ -16,6 +16,16 @@ The MATCH expression is built from quoted tokens only, so user text can never be
 syntax. Tokens are OR-ed: BM25 ranks clips matching more (and rarer) terms first, while
 a clip matching one term of a long query still shows up. A "quoted phrase" stays a phrase.
 
+Meaning first, words as a boost. A keyword hit only takes part in the fusion when it is
+strong (`COVERAGE_*`): the clip matches a quoted phrase of the query, or matches enough of
+its content terms (all of them for 1-2 terms, at least half for 3 or more). Coverage is
+counted per clip and per term over both indexes (one FTS5 MATCH per term, restricted to the
+candidate clips). A clip matching one word of a long query gets no keyword credit.
+
+Relevance cutoff: a clip without a (gated) keyword hit is dropped when its raw cosine is
+below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
+Both values are provisional (Phase 3 tuning). `all_matches=True` switches the cutoff off.
+
 Videos that are not `done`, and duplicate records (they point at an original that is
 shown instead, flagged as having duplicates), never appear.
 """
@@ -23,6 +33,7 @@ shown instead, flagged as having duplicates), never appear.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import sqlite3
 import threading
@@ -44,7 +55,11 @@ SNIPPET_CHARS = 200
 SNIPPET_TOKENS = 24
 HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
 CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
-DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 1.0}
+DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5}   # meaning first, words as a boost
+MIN_SIMILARITY = 0.30     # provisional (Phase 3): absolute cosine floor
+SIMILARITY_MARGIN = 0.12  # provisional (Phase 3): max distance below the best cosine
+SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
+COVERAGE_FRACTION = 0.5   # longer queries: share of terms a keyword hit must cover
 
 
 # --------------------------------------------------------------------------- query text
@@ -57,16 +72,28 @@ STOPWORDS = frozenset(
     "as i you he she we they my your his her our their there here do does did".split())
 
 
+def query_parts(text: str) -> list[tuple[str, bool]]:
+    """(term, is_quoted_phrase) pairs: see `query_terms`."""
+    terms = [(p.strip(), True) for p in _PHRASE.findall(text)]
+    rest = _PHRASE.sub(" ", text).replace('"', " ")
+    terms += [(w, False) for w in rest.split()]
+    terms = [t for t in terms if any(ch.isalnum() for ch in t[0])]
+    content = [t for t in terms if t[0].lower() not in STOPWORDS]
+    return content or terms
+
+
 def query_terms(text: str) -> list[str]:
     """Phrases (from "quoted" parts) and whitespace-separated words that contain a letter or digit.
 
     Stop words are left out unless nothing else is left."""
-    terms = [p.strip() for p in _PHRASE.findall(text)]
-    rest = _PHRASE.sub(" ", text).replace('"', " ")
-    terms += rest.split()
-    terms = [t for t in terms if any(ch.isalnum() for ch in t)]
-    content = [t for t in terms if t.lower() not in STOPWORDS]
-    return content or terms
+    return [t for t, _ in query_parts(text)]
+
+
+def required_coverage(n_terms: int) -> int:
+    """How many distinct query terms a keyword hit must match to count."""
+    if n_terms <= SHORT_QUERY_TERMS:
+        return n_terms
+    return math.ceil(n_terms * COVERAGE_FRACTION)
 
 
 def match_expression(terms: list[str], min_chars: int = 1) -> str | None:
@@ -84,6 +111,7 @@ class ClipHit:
     end: float
     score: float
     ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram (1-based)
+    similarity: float | None = None  # raw cosine of the query and this clip
 
 
 @dataclass
@@ -105,6 +133,7 @@ class VideoResult:
     duplicates: list[dict]          # [{video_id, path}] of exact copies recorded for this video
     score: float                    # RRF score of the best clip
     ranks: dict[str, int | None]    # per-retriever rank of the best clip
+    similarity: float | None = None  # raw cosine of the query and the best clip (None: no vector)
     more_matches: list[ClipHit] = field(default_factory=list)
     more_total: int = 0
 
@@ -118,6 +147,22 @@ class Row:
     clip_id: int
     score: float
     ranks: dict[str, int | None]
+    similarity: float | None = None
+
+
+@dataclass
+class _Vec:
+    """Vector retriever output: ranked clip ids plus the raw cosines."""
+    ranked: list[int]
+    scores: np.ndarray              # cosine per matrix row (-inf: filtered out)
+    pos: dict[int, int]             # clip id -> matrix row
+    best: float | None              # best cosine of this query (after the language filter)
+
+    def sim(self, clip_id: int) -> float | None:
+        i = self.pos.get(clip_id)
+        if i is None or not np.isfinite(self.scores[i]):
+            return None
+        return float(self.scores[i])
 
 
 # --------------------------------------------------------------------------- searcher
@@ -131,11 +176,15 @@ class Searcher:
 
     def __init__(self, db_source: str | Path | sqlite3.Connection, sidecars: Path | None = None,
                  device: str = "cuda", weights: dict[str, float] | None = None,
-                 reranker: Callable[[str, list[Row]], list[Row]] | None = None):
+                 reranker: Callable[[str, list[Row]], list[Row]] | None = None,
+                 min_similarity: float = MIN_SIMILARITY, margin: float = SIMILARITY_MARGIN):
         self._source = db_source
         self.sidecars = Path(sidecars) if sidecars else None
         self.device = device
         self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
+        self.min_similarity = min_similarity
+        self.margin = margin
+        self.hidden = 0               # clips the cutoff dropped in the last search
         self.reranker = reranker      # hook: (query, merged rows) -> reordered rows; off by default
         self.last_used: float | None = None   # time.time() of the last search
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
@@ -146,7 +195,15 @@ class Searcher:
         self._matrix = np.zeros((0, embed.DIMS), dtype=np.float16)
         self._langs: dict[int, tuple[str, str]] = {}   # clip id -> (speech, text), lower-case
         self._masks: dict[str, np.ndarray] = {}
+        self._pos: dict[int, int] = {}
         self.refresh()
+
+    @classmethod
+    def from_config(cls, cfg, device: str = "cuda") -> "Searcher":
+        """A searcher for `cfg.folders` with the `[search]` weights and cutoff."""
+        return cls(cfg.folders.db_path, sidecars=cfg.folders.sidecars, device=device,
+                   weights={"keyword": cfg.search.keyword_weight},
+                   min_similarity=cfg.search.min_similarity, margin=cfg.search.similarity_margin)
 
     # ---- connection
 
@@ -175,8 +232,9 @@ class Searcher:
                 con.close()
         matrix = np.stack(rows) if rows else np.zeros((0, embed.DIMS), dtype=np.float16)
         ids_arr = np.asarray(ids, dtype=np.int64)
+        pos = {c: i for i, c in enumerate(ids)}
         with self._data_lock:
-            self._ids, self._matrix, self._langs, self._masks = ids_arr, matrix, ok, {}
+            self._ids, self._matrix, self._langs, self._masks, self._pos = ids_arr, matrix, ok, {}, pos
         return len(ids)
 
     @property
@@ -239,12 +297,12 @@ class Searcher:
 
     # ---- retrievers
 
-    def _vector_ranking(self, query: str, lang: str | None) -> list[int]:
+    def _vector_ranking(self, query: str, lang: str | None) -> _Vec:
         if not len(self._ids):
-            return []
+            return _Vec([], np.zeros(0, dtype=np.float32), {}, None)
         q = self._query_vector(query)
         with self._data_lock:
-            ids, matrix = self._ids, self._matrix
+            ids, matrix, pos = self._ids, self._matrix, self._pos
             if q.shape[0] != matrix.shape[1]:
                 raise RuntimeError("query vector size does not match the index")
             scores = np.empty(len(ids), dtype=np.float32)
@@ -255,7 +313,9 @@ class Searcher:
         n = min(CANDIDATES, len(scores))
         top = np.argpartition(-scores, n - 1)[:n]
         top = top[np.argsort(-scores[top], kind="stable")]
-        return [int(ids[i]) for i in top if np.isfinite(scores[i])]
+        ranked = [int(ids[i]) for i in top if np.isfinite(scores[i])]
+        best = float(scores[top[0]]) if ranked else None
+        return _Vec(ranked, scores, pos, best)
 
     @staticmethod
     def _fts_ranking(con: sqlite3.Connection, table: str, expr: str | None,
@@ -277,6 +337,37 @@ class Searcher:
             log.warning("keyword search failed for %r: %s", expr, e)
             return []
 
+    @staticmethod
+    def _gate(con: sqlite3.Connection, parts: list[tuple[str, bool]], word: list[int],
+              tri: list[int], lang: str | None = None) -> tuple[list[int], list[int]]:
+        """Keep only keyword hits that are strong: they match a quoted phrase of the query, or
+        enough distinct terms (`required_coverage`). One MATCH per term and index, restricted
+        to the candidate clips; a term counts once even if both indexes find it."""
+        cands = sorted(set(word) | set(tri))
+        if not cands:
+            return word, tri
+        need = required_coverage(len(parts))
+        q = ",".join("?" * len(cands))
+        matched: dict[int, set[int]] = {c: set() for c in cands}
+        phrase: set[int] = set()
+        for i, (term, is_phrase) in enumerate(parts):
+            expr = match_expression([term])
+            for table, min_chars in (("clips_fts", 1), ("clips_fts_tri", 3)):
+                if len(term) < min_chars or not expr:
+                    continue
+                try:
+                    rows = con.execute(f"SELECT rowid FROM {table} WHERE {table} MATCH ? "
+                                       f"AND rowid IN ({q})", [expr, *cands]).fetchall()
+                except sqlite3.OperationalError as e:
+                    log.warning("coverage check failed for %r: %s", expr, e)
+                    continue
+                for (rid,) in rows:
+                    matched[rid].add(i)
+                    if is_phrase:
+                        phrase.add(rid)
+        ok = {c for c in cands if c in phrase or len(matched[c]) >= need}
+        return [c for c in word if c in ok], [c for c in tri if c in ok]
+
     # ---- merge
 
     def _merge(self, vec: list[int], word: list[int], tri: list[int]) -> list[Row]:
@@ -297,15 +388,20 @@ class Searcher:
 
     # ---- search
 
-    def search(self, query: str, limit: int = 20, lang: str | None = None) -> list[VideoResult]:
-        """Top `limit` videos for `query`, best clip first, optionally only for one language."""
+    def search(self, query: str, limit: int = 20, lang: str | None = None,
+               all_matches: bool = False) -> list[VideoResult]:
+        """Top `limit` videos for `query`, best clip first, optionally only for one language.
+
+        Weak matches (see the module docstring) are left out unless `all_matches`."""
         self.last_used = time.time()
         self.timings = {}
+        self.hidden = 0
         query = query.strip()
         if not query or limit <= 0:
             return []
         t0 = time.perf_counter()
-        terms = query_terms(query)
+        parts = query_parts(query)
+        terms = [t for t, _ in parts]
         word_expr = match_expression(terms)
         tri_expr = match_expression(terms, min_chars=3)
         lang = lang.strip() if lang and lang.strip() else None
@@ -319,9 +415,16 @@ class Searcher:
             t = time.perf_counter()
             word = self._fts_ranking(con, "clips_fts", word_expr, lang)
             tri = self._fts_ranking(con, "clips_fts_tri", tri_expr, lang)
+            word, tri = self._gate(con, parts, word, tri)
             self.timings["keyword"] = time.perf_counter() - t
 
-            merged = self._merge(vec, word, tri)
+            merged = self._merge(vec.ranked, word, tri)
+            for r in merged:
+                r.similarity = vec.sim(r.clip_id)
+            if not all_matches:
+                kept = [r for r in merged if self._relevant(r, vec.best)]
+                self.hidden = len(merged) - len(kept)
+                merged = kept
             if self.reranker:
                 merged = self.reranker(query, merged)
             results = self._group(con, merged, limit, word_expr, tri_expr, set(word), set(tri))
@@ -331,6 +434,11 @@ class Searcher:
         self.timings["total"] = time.perf_counter() - t0
         self.last_used = time.time()
         return results
+
+    def _relevant(self, row: Row, best: float | None) -> bool:
+        if row.ranks["keyword"] is not None or row.similarity is None or best is None:
+            return True
+        return row.similarity >= self.min_similarity and row.similarity >= best - self.margin
 
     # ---- grouping and details
 
@@ -369,9 +477,9 @@ class Searcher:
                 snippet=snippet, snippet_is_match=is_match, thumbnail=thumb,
                 speech_lang=c["speech_lang"], text_lang=c["text_lang"],
                 has_duplicates=bool(dups.get(vid)), duplicates=dups.get(vid, []),
-                score=best.score, ranks=best.ranks,
+                score=best.score, ranks=best.ranks, similarity=best.similarity,
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
-                                      r.score, r.ranks) for r in rest[:MORE_MATCHES]],
+                                      r.score, r.ranks, r.similarity) for r in rest[:MORE_MATCHES]],
                 more_total=len(rest)))
         return results
 

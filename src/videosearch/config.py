@@ -54,6 +54,9 @@ class Search:
     host: str = "127.0.0.1"
     port: int = 8700
     idle_unload_minutes: int = 15
+    min_similarity: float = 0.30      # cosine floor for results without a strong keyword hit
+    similarity_margin: float = 0.12   # ... and max distance below the query's best cosine
+    keyword_weight: float = 0.5       # RRF weight of the keyword retriever (vector is 1.0)
 
 
 @dataclass(frozen=True)

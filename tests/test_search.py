@@ -92,22 +92,26 @@ def test_cjk_substring_through_trigram(con):
     assert res[0].ranks["trigram"] == 1 and res[0].ranks["word"] is None
     assert "«会議が»" in res[0].snippet
     # two characters: below the trigram minimum, no keyword hit and no error
-    assert Searcher(con).search("会議")[0].ranks["keyword"] is None
+    assert Searcher(con).search("会議", all_matches=True)[0].ranks["keyword"] is None
 
 
 def test_or_semantics_partial_matches_rank_by_bm25(con):
+    # 3 terms: a hit must cover at least 2 of them; BM25 orders the hits that pass
     both = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="a", transcript="red balloon over the town")
-    one = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="b", transcript="a red scarf")
-    res = Searcher(con).search("red balloon")
-    assert {both, one} <= set(ids(res))
-    assert res[0].clip_id == both and res[0].ranks["word"] == 1 and res[1].ranks["word"] == 2
+    two = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="b", transcript="a red balloon")
+    one = add_clip(con, add_video(con, "c.mp4"), 0, vec_text="c", transcript="a red scarf")
+    res = Searcher(con).search("red balloon town", all_matches=True)
+    assert {both, two, one} <= set(ids(res))
+    by = {r.clip_id: r for r in res}
+    assert by[both].ranks["word"] == 1 and by[two].ranks["word"] == 2
+    assert by[one].ranks["word"] is None          # one of three terms: below the gate
 
 
 def test_quoted_phrase_matches_as_phrase(con):
     exact = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="a", transcript="please go home now")
     scattered = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="b", transcript="home is where you go")
     s = Searcher(con)
-    r = {x.clip_id: x for x in s.search('"go home"')}
+    r = {x.clip_id: x for x in s.search('"go home"', all_matches=True)}
     assert r[exact].ranks["word"] == 1 and r[scattered].ranks["word"] is None
 
 
@@ -136,12 +140,15 @@ def test_rrf_scores_weights_and_order(con):
     s = Searcher(con)
     rows = s._merge([1, 2, 3], [3, 4], [])
     by = {r.clip_id: r for r in rows}
-    assert by[3].score == pytest.approx(1 / 63 + 1 / 61)          # in both lists
+    assert s.weights == {"vector": 1.0, "keyword": 0.5}           # meaning first, words as a boost
+    assert by[3].score == pytest.approx(1 / 63 + 0.5 / 61)        # in both lists
     assert by[1].score == pytest.approx(1 / 61)
-    assert by[4].score == pytest.approx(1 / 62)                   # keyword rank 2
-    assert [r.clip_id for r in rows][0] == 3                      # appearing in both wins
+    assert by[4].score == pytest.approx(0.5 / 62)                 # keyword rank 2
+    assert [r.clip_id for r in rows] == [3, 1, 2, 4]              # a strong word match boosts
     assert by[3].ranks == {"vector": 3, "keyword": 1, "word": 1, "trigram": None}
 
+    s.weights = {"vector": 1.0, "keyword": 1.0}
+    assert {r.clip_id: r.score for r in s._merge([1, 2, 3], [3, 4], [])}[3] == pytest.approx(1 / 63 + 1 / 61)
     s.weights = {"vector": 1.0, "keyword": 0.0}
     assert [r.clip_id for r in s._merge([1, 2], [2], [])][:2] == [1, 2]
     s.weights = {"vector": 0.0, "keyword": 1.0}
@@ -158,7 +165,7 @@ def test_keyword_rank_is_best_of_word_and_trigram(con):
 def test_hybrid_agreement_beats_single_retriever(con):
     both = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="red balloon", transcript="a red balloon")
     only_vec = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="red balloon", transcript="plain")
-    only_kw = add_clip(con, add_video(con, "c.mp4"), 0, vec_text="unrelated", transcript="balloon")
+    only_kw = add_clip(con, add_video(con, "c.mp4"), 0, vec_text="unrelated", transcript="red balloon")
     res = Searcher(con).search("red balloon")
     assert ids(res)[0] == both
     assert set(ids(res)) == {both, only_vec, only_kw}
@@ -167,9 +174,9 @@ def test_hybrid_agreement_beats_single_retriever(con):
 def test_grouping_by_video_with_more_matches(con):
     v = add_video(con, "long.mp4")
     c0 = add_clip(con, v, 0, vec_text="a", transcript="sunset over water", start=0, end=20)
-    c1 = add_clip(con, v, 1, vec_text="b", transcript="sunset again", start=20, end=40)
+    c1 = add_clip(con, v, 1, vec_text="b", transcript="sunset over lake", start=20, end=40)
     add_clip(con, v, 2, vec_text="c", transcript="nothing", start=40, end=60)
-    other = add_clip(con, add_video(con, "short.mp4"), 0, vec_text="d", transcript="a sunset")
+    other = add_clip(con, add_video(con, "short.mp4"), 0, vec_text="d", transcript="a sunset over the water")
     res = Searcher(con).search("sunset over water")
     assert len(res) == 2 and len({r.video_id for r in res}) == 2
     top = res[0]
@@ -195,6 +202,115 @@ def test_long_snippet_is_cut(con):
     add_clip(con, add_video(con, "a.mp4"), 0, vec_text="q", transcript="word " * 200)
     r = Searcher(con).search("q")[0]
     assert not r.snippet_is_match and len(r.snippet) <= search.SNIPPET_CHARS + 1
+
+
+# ------------------------------------------------------------------ keyword gate and cutoff
+
+def test_one_word_keyword_hit_gets_no_credit_regression(con):
+    """The semantic match shares no words with the query; an unrelated clip shares one."""
+    q = "guys going crazy about a store promotion in japanese"
+    semantic = add_clip(con, add_video(con, "s.mp4"), 0, vec_text=q, transcript="completely different words")
+    noise = add_clip(con, add_video(con, "n.mp4"), 0, vec_text="ocean waves", transcript="hello guys welcome")
+    s = Searcher(con)
+    res = s.search(q, all_matches=True)
+    assert ids(res) == [semantic, noise]
+    assert res[1].ranks["keyword"] is None and res[1].ranks["word"] is None
+    assert res[0].similarity == pytest.approx(1.0, abs=1e-3)
+    assert ids(s.search(q)) == [semantic]                  # and the cutoff hides it by default
+
+
+def test_coverage_rule_by_query_length():
+    assert [search.required_coverage(n) for n in (1, 2, 3, 4, 5, 7)] == [1, 2, 2, 2, 3, 4]
+
+
+def test_short_exact_query_needs_all_terms(con):
+    full = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="a", transcript="ask Jane Doe about it")
+    half = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="b", transcript="Jane went home")
+    res = {r.clip_id: r for r in Searcher(con).search("jane doe", all_matches=True)}
+    assert res[full].ranks["keyword"] == 1
+    assert res[half].ranks["keyword"] is None             # one of two terms: below the gate
+    assert [r.clip_id for r in Searcher(con).search("jane doe")] == [full]
+
+
+def test_terms_can_be_found_in_different_columns(con):
+    cid = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="a", transcript="red balloon", caption="a town square")
+    res = Searcher(con).search("red town")
+    assert ids(res) == [cid] and res[0].ranks["keyword"] == 1
+
+
+def test_quoted_phrase_counts_alone(con):
+    q = 'a very long query with many words "go home"'
+    hit = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="a", transcript="please go home now")
+    miss = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="b", transcript="a very long")
+    res = {r.clip_id: r for r in Searcher(con).search(q, all_matches=True)}
+    assert res[hit].ranks["keyword"] == 1                 # the phrase alone passes the gate
+    assert res[miss].ranks["keyword"] is None             # 2 of 6 terms is below half
+
+
+def test_trigram_coverage_for_cjk(con):
+    both = add_clip(con, add_video(con, "a.mp4", speech="ja"), 0, vec_text="q", ocr_text="今日は会議があります 明日は休みです")
+    one = add_clip(con, add_video(con, "b.mp4", speech="ja"), 0, vec_text="r", ocr_text="会議だけ")
+    res = {r.clip_id: r for r in Searcher(con).search("会議が 休みです", all_matches=True)}
+    assert res[both].ranks["trigram"] is not None and res[both].ranks["keyword"] == 1
+    assert res[one].ranks["keyword"] is None
+    # a single CJK term still works as before
+    assert ids(Searcher(con).search("会議が")) == [both]
+
+
+def _cos_library(con):
+    """Clips whose cosine to the query "q0" is ~1 (best), ~0.7 and ~0 by construction."""
+    best = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="q0", transcript="aaa")
+    mid = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="q0 x1", transcript="bbb")
+    far = add_clip(con, add_video(con, "c.mp4"), 0, vec_text="y1", transcript="ccc")
+    return best, mid, far
+
+
+def test_cutoff_absolute_floor(con):
+    best, mid, far = _cos_library(con)
+    s = Searcher(con, margin=10.0)                          # margin out of the way
+    assert ids(s.search("q0")) == [best, mid]
+    assert s.hidden == 1
+    s.min_similarity = 0.9
+    assert ids(s.search("q0")) == [best]
+
+
+def test_cutoff_margin_below_best(con):
+    best, mid, far = _cos_library(con)
+    s = Searcher(con, min_similarity=-1.0, margin=0.1)      # floor out of the way
+    assert ids(s.search("q0")) == [best]
+    s.margin = 0.5
+    assert ids(s.search("q0")) == [best, mid]
+    s.margin = 5.0
+    assert set(ids(s.search("q0"))) == {best, mid, far}
+
+
+def test_keyword_hit_is_exempt_from_cutoff(con):
+    add_clip(con, add_video(con, "a.mp4"), 0, vec_text="q0", transcript="aaa")
+    kw = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="y1", transcript="the q0 word")
+    res = Searcher(con).search("q0")
+    assert kw in ids(res) and {r.clip_id: r for r in res}[kw].similarity < 0.3
+
+
+def test_all_disables_cutoff_and_nothing_good_is_empty(con):
+    best, mid, far = _cos_library(con)
+    s = Searcher(con)
+    assert s.search("zzz unrelated query") == [] and s.hidden == 3
+    assert set(ids(s.search("zzz unrelated query", all_matches=True))) == {best, mid, far}
+    assert s.hidden == 0
+
+
+def test_similarity_is_exposed(con):
+    best, mid, _ = _cos_library(con)
+    res = Searcher(con, margin=1.0).search("q0")
+    assert res[0].similarity == pytest.approx(1.0, abs=1e-3)
+    assert 0.3 < res[1].similarity < res[0].similarity
+    assert res[0].to_dict()["similarity"] == res[0].similarity
+
+
+def test_config_defaults_and_searcher_from_config(config_file):
+    cfg = load_config(config_file)
+    s = Searcher.from_config(cfg, device="cpu")
+    assert (s.min_similarity, s.margin, s.weights) == (0.30, 0.12, {"vector": 1.0, "keyword": 0.5})
 
 
 # ------------------------------------------------------------------ filters, duplicates, status
@@ -242,7 +358,7 @@ def test_refresh_loads_new_vectors(con):
     assert s.clip_count == 1
     new = add_clip(con, v, 1, vec_text="quantum llama", transcript="second")
     assert s.clip_count == 1
-    assert s.search("quantum llama")[0].ranks["vector"] != 1 or s.search("quantum llama")[0].clip_id != new
+    assert new not in ids(s.search("quantum llama", all_matches=True))
     assert s.refresh() == 2
     top = s.search("quantum llama")[0]
     assert top.clip_id == new and top.ranks["vector"] == 1
@@ -335,25 +451,34 @@ def library(config_file):
 def test_cli_text_output(library, capsys):
     assert main(["-c", str(library), "search", "zorblat"]) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[0].startswith(" 1  ") and "talk.mp4  1:05–2:05  [en/ja] +1 more" in out[0]
+    assert out[0].startswith(" 1  match ") and "talk.mp4  1:05–2:05  [en/ja]" in out[0]
+    assert "more" not in out[0]          # the unrelated second clip is cut off
     assert "«ZORBLAT»" in out[1]
-    assert all("other.mp4" not in line for line in out[:1])
+    assert len(out) == 2
+    assert main(["-c", str(library), "search", "zorblat", "--all"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "talk.mp4  1:05–2:05  [en/ja] +1 more" in out[0]
+    assert any("other.mp4" in line for line in out)
 
 
 def test_cli_options(library, capsys):
     assert main(["-c", str(library), "search", "zorblat", "-n", "1", "--lang", "fr"]) == 0
+    assert "no good matches" in capsys.readouterr().out      # weak vector hit only
+    assert main(["-c", str(library), "search", "zorblat", "-n", "1", "--lang", "fr", "--all"]) == 0
     assert "other.mp4" in capsys.readouterr().out
-    assert main(["-c", str(library), "search", "zorblat", "--lang", "de"]) == 0
+    assert main(["-c", str(library), "search", "zorblat", "--lang", "de", "--all"]) == 0
     assert capsys.readouterr().out.strip() == "no matches"
 
 
 def test_cli_json(library, capsys):
-    assert main(["-c", str(library), "search", "zorblat", "-n", "5", "--json"]) == 0
+    assert main(["-c", str(library), "search", "zorblat", "-n", "5", "--json", "--all"]) == 0
     data = json.loads(capsys.readouterr().out)
+    assert data["all"] is True
     assert data["query"] == "zorblat" and "total" in data["timings_ms"]
     first = data["results"][0]
     assert first["file_name"] == "talk.mp4" and first["start"] == 65 and first["more_total"] == 1
     assert first["ranks"]["keyword"] == 1 and "«ZORBLAT»" in first["snippet"]
+    assert first["similarity"] is not None
 
 
 def test_cli_cpu_flag_and_hostile_query(library, capsys, monkeypatch):

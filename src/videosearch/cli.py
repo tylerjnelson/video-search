@@ -224,23 +224,27 @@ def cmd_search(args: argparse.Namespace) -> int:
     from .search import Searcher
 
     cfg = load_config(args.config)
-    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars,
-                        device="cpu" if args.cpu else "cuda")
-    results = searcher.search(args.query, limit=args.limit, lang=args.lang)
+    searcher = Searcher.from_config(cfg, device="cpu" if args.cpu else "cuda")
+    results = searcher.search(args.query, limit=args.limit, lang=args.lang, all_matches=args.all)
     timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
     if args.json:
         print(json.dumps({"query": args.query, "lang": args.lang, "device": searcher.device,
-                          "timings_ms": timings, "results": [r.to_dict() for r in results]},
+                          "timings_ms": timings, "all": args.all, "hidden": searcher.hidden,
+                          "results": [r.to_dict() for r in results]},
                          ensure_ascii=False, indent=2))
         return 0
     if not results:
-        print("no matches")
+        if args.all or not searcher.hidden:
+            print("no matches")
+        else:
+            print(f"no good matches ({searcher.hidden} weaker clip(s) hidden; use --all to show them)")
         return 0
     for i, r in enumerate(results, 1):
         langs = f"{r.speech_lang or '-'}/{r.text_lang or '-'}"
         extra = (f" +{r.more_total} more" if r.more_total else "") + (
             f" dup x{len(r.duplicates)}" if r.has_duplicates else "")
-        print(f"{i:>2}  {r.score:.4f}  {r.file_name}  {_mmss(r.start)}–{_mmss(r.end)}  "
+        sim = f"{r.similarity:.2f}" if r.similarity is not None else "  - "
+        print(f"{i:>2}  match {sim}  {r.file_name}  {_mmss(r.start)}–{_mmss(r.end)}  "
               f"[{langs}]{extra}")
         line = _one_line(r)
         if line:
@@ -362,6 +366,7 @@ def build_parser() -> argparse.ArgumentParser:
     sea.add_argument("query", help='words to look for; "quoted text" matches as a phrase')
     sea.add_argument("-n", "--limit", type=int, default=20, help="max videos (default 20)")
     sea.add_argument("--lang", help="only videos whose speech or on-screen text language is this code")
+    sea.add_argument("--all", action="store_true", help="also show weak matches (no relevance cutoff)")
     sea.add_argument("--cpu", action="store_true", help="embed the query on the CPU")
     sea.add_argument("--json", action="store_true", help="print results as JSON")
     sea.set_defaults(func=cmd_search)
