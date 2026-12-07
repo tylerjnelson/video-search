@@ -39,11 +39,11 @@ def test_rate_words_for_other_languages_and_pieces_join():
 
 
 def test_rate_labels_by_family():
-    # 12 words in 2.4 s speech = 5 w/s: very fast English; 12 characters in 2.4 s = 5 chars/s: normal Japanese
-    en = audio.speech_rate(words("one two three four five six seven eight nine ten eleven twelve",
-                                 step=0.2, dur=0.2), "en")
+    # 15 words in 3.0 s speech = 5 w/s: very fast English; 15 characters in 3.0 s = 5 chars/s: normal Japanese
+    en = audio.speech_rate(words("one two three four five six seven eight nine ten eleven twelve "
+                                 "thirteen fourteen fifteen", step=0.2, dur=0.2), "en")
     assert en["rate"] == pytest.approx(5.0, abs=0.1) and en["label"] == "very fast"
-    ja = [{"start": i * 0.2, "end": i * 0.2 + 0.2, "word": "あ"} for i in range(12)]
+    ja = [{"start": i * 0.2, "end": i * 0.2 + 0.2, "word": "あ"} for i in range(15)]
     r = audio.speech_rate(ja, "ja")
     assert r["rate"] == pytest.approx(5.0, abs=0.1) and r["label"] == "normal"
     assert audio.rate_label(7.0, "cjk") == "fast" and audio.rate_label(8.5, "cjk") == "very fast"
@@ -53,16 +53,32 @@ def test_rate_labels_by_family():
 
 
 def test_rate_covers_only_time_with_speech():
-    # two bursts of 3 words in 0.8 s each, 10 s apart: pauses do not count
-    ws = words("a b c", 0.0, 0.3, 0.2) + words("d e f", 10.0, 0.3, 0.2)
+    # two bursts of 6 words in 1.7 s each, 10 s apart: pauses do not count
+    ws = words("a b c d e f", 0.0, 0.3, 0.2) + words("g h i j k l", 10.0, 0.3, 0.2)
     r = audio.speech_rate(ws, "en")
-    assert r["covered_s"] == pytest.approx(1.6, abs=0.01)      # two runs of 0.8 s
-    assert r["rate"] == pytest.approx(3.75, abs=0.01) and r["label"] == "fast"
+    assert r["covered_s"] == pytest.approx(3.4, abs=0.01)      # two runs of 1.7 s
+    assert r["rate"] == pytest.approx(3.53, abs=0.01) and r["label"] == "fast"
 
 
 def test_rate_needs_enough_speech():
     assert audio.speech_rate(words("hi there"), "en")["label"] is None        # 2 words
     assert audio.speech_rate(words("one two three", dur=0.1, step=0.1), "en")["rate"] is None  # 0.3 s
+
+
+def test_short_speech_gets_no_rate():
+    # 5 words (under MIN_UNITS) stretched over 4 s would read as "slow"
+    stretched = words("no no no no no", 0.0, 0.8, 0.8)
+    assert audio.speech_rate(stretched, "en")["rate"] is None
+    # 8 words in 2.4 s: enough words, but under MIN_SPEECH_S of speech
+    quick = words("a b c d e f g h", 0.0, 0.3, 0.3)
+    assert audio.speech_rate(quick, "en")["label"] is None
+    # 6 drawn-out words over 4.6 s: a rate, but never "slow" with so few words
+    drawn = words("tweet tweet tweet oh no yes", 0.0, 0.8, 0.8)
+    r = audio.speech_rate(drawn, "en")
+    assert r["rate"] == pytest.approx(1.25, abs=0.05) and r["label"] is None
+    # enough words and time: slow is possible
+    slow = words("one two three four five six seven eight nine ten", 0.0, 0.8, 0.5)
+    assert audio.speech_rate(slow, "en")["label"] == "slow"
 
 
 def test_clip_words_by_midpoint():
@@ -135,8 +151,19 @@ def test_select_tags_maps_thresholds_and_drops_generic():
     assert [(t["tag"], t["score"]) for t in tags] == [
         ("dog barking", 0.7), ("laughter", 0.62), ("shouting", 0.31)]
     assert tags[0]["label"] == "Bark"                       # the better label of the group
-    assert audio.select_tags(raw, threshold=0.05)[-1]["tag"] == "siren"
     assert audio.select_tags({"Speech": 0.99}) == []
+
+
+def test_alarm_like_tags_need_a_higher_score():
+    common = {"Laughter": 0.31, "Music": 0.3, "Crowd": 0.35, "Applause": 0.32, "Screaming": 0.3}
+    assert {t["tag"] for t in audio.select_tags(common)} == {"laughter", "music", "crowd", "applause",
+                                                             "screaming"}
+    rare = {"Siren": 0.42, "Alarm": 0.45, "Gunshot, gunfire": 0.33, "Explosion": 0.49, "Thunder": 0.3}
+    assert audio.select_tags(rare) == []
+    kept = audio.select_tags({"Siren": 0.5, "Gunshot, gunfire": 0.8, "Explosion": 0.49})
+    assert [t["tag"] for t in kept] == ["gunshot", "siren"]
+    assert audio.RARE_THRESHOLD > audio.TAG_THRESHOLD
+    assert {"siren", "explosion", "gunshot"} <= audio.RARE_WORDS and "laughter" not in audio.RARE_WORDS
 
 
 def test_every_mapped_label_is_a_real_audioset_label():
@@ -169,10 +196,43 @@ def test_notes_string():
         "fast, excited speech in Japanese; loud; laughter"
     assert audio.build_notes("English", {"label": "normal"}, "normal", False, []) == "speech in English"
     assert audio.build_notes("English", {"label": None}, None, True, []) == "excited speech in English"
+    assert audio.build_notes("Japanese", {"kind": "singing", "label": None}, "loud", False,
+                             [{"tag": "singing"}, {"tag": "music"}]) == "singing in Japanese; loud; music"
     assert audio.build_notes(None, {"label": "slow"}, "quiet", False, tags) == \
         "slow speech; quiet; laughter; music"
     assert audio.build_notes(None, None, "normal", False, []) == ""
     assert audio.build_notes(None, None, "loud", False, tags[1:]) == "loud; music"
+
+
+def test_sung_vocals_versus_speech():
+    assert audio.is_sung({"Music": 0.94, "Pop music": 0.2})                    # a song: no speech label
+    assert audio.is_sung({"Singing": 0.7, "Speech": 0.2})
+    assert audio.is_sung({"Music": 0.8, "Speech": 0.3})
+    assert not audio.is_sung({"Music": 0.8, "Speech": 0.7})                    # voice over music
+    assert not audio.is_sung({"Music": 0.92, "Speech": 0.86})                  # commentary with music
+    assert not audio.is_sung({"Music": 0.5})                                   # too weak
+    assert not audio.is_sung({"Speech": 0.9}) and not audio.is_sung({})
+
+
+def test_sung_lyrics_are_singing_not_speech(fake_tagger):
+    tr = {"segments": [{"start": 0, "end": 4, "text": "x", "words": [
+        {"start": i * 0.3, "end": i * 0.3 + 0.3, "word": " la"} for i in range(13)]}]}
+    fake_tagger.raw = {"Music": 0.94, "Singing": 0.4}
+    loud = lambda s: {"integrated": -12.0, "lra": 3.0, "max_momentary": -8.0}
+    out = audio.analyse_clip(fake_tagger, np.zeros(16000 * 4, dtype=np.float32), tr, "ja", 0.0, 4.0,
+                             loudness=loud)
+    assert out["speech"]["kind"] == "singing" and out["speech"]["rate"] is None
+    assert out["speech"]["label"] is None and out["energetic"] is False
+    assert out["notes"] == "singing in Japanese; loud; music"      # no speech rate, no "excited"
+    assert "speech" not in out["notes"]
+    fake_tagger.raw = {"Music": 0.6, "Singing": 0.65, "Speech": 0.1}
+    out = audio.analyse_clip(fake_tagger, np.zeros(16000 * 4, dtype=np.float32), tr, "en", 0.0, 4.0,
+                             loudness=loud)
+    assert out["notes"].startswith("singing in English") and "; singing" not in out["notes"]
+    fake_tagger.raw = {"Speech": 0.9, "Music": 0.3}
+    out = audio.analyse_clip(fake_tagger, np.zeros(16000 * 4, dtype=np.float32), tr, "en", 0.0, 4.0)
+    assert out["speech"]["kind"] == "speech" and "speech in English" in out["notes"]
+    assert "singing" not in out["notes"]
 
 
 def test_energetic_heuristic():
@@ -190,7 +250,7 @@ def test_energetic_heuristic():
 def test_analyse_clip_with_fakes(fake_tagger):
     tr = {"segments": [{"start": 0, "end": 3, "text": "x", "words": [
         {"start": i / 7, "end": (i + 1) / 7, "word": "あ"} for i in range(21)]}]}
-    fake_tagger.raw = {"Speech": 0.9, "Laughter": 0.7}
+    fake_tagger.raw = {"Speech": 0.9, "Laughter": 0.7, "Siren": 0.4}      # the siren is under its threshold
     out = audio.analyse_clip(fake_tagger, np.zeros(16000 * 3, dtype=np.float32), tr, "ja", 0.0, 3.0,
                              loudness=lambda s: {"integrated": -14.0, "lra": 3.0, "max_momentary": -8.0})
     assert out["language"] == "Japanese" and out["speech"]["label"] == "fast"

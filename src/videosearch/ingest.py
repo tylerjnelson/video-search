@@ -298,7 +298,7 @@ class AudioStage(Stage):
     """
 
     name = "audio"
-    version = "1"
+    version = "3"  # 3: singing vs speech, no rate for short speech, higher threshold for rare tags
     backfillable = True
     in_version = False
     needs = ("probe", "transcribe", "segment")
@@ -330,6 +330,7 @@ class AudioStage(Stage):
         write_json(video.sidecars / "audio.json", {
             "version": self.version, "tagger": audio.TAGGER_MODEL, "no_audio": samples is None,
             "speech_lang": row["speech_lang"], "tag_threshold": audio.TAG_THRESHOLD,
+            "rare_threshold": audio.RARE_THRESHOLD,
             "clips": clips,
         })
         log.debug("audio %s: %d clip(s)", video.path.name, len(clips))

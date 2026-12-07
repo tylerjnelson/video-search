@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from videosearch import db, embed, eval as ev
+from videosearch import caption, db, embed, eval as ev
 from videosearch import experiment as ex
 from videosearch.cli import main
 from videosearch.ingest import Ingest, StopSignal
@@ -18,31 +18,10 @@ needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs 
 
 # ------------------------------------------------------------------ prompt and text
 
-def test_caption2_prompt_has_everything_and_names_the_language():
-    p = ex.caption2_prompt("きょうはいい天気ですね", "Japanese", "SALE 50%", "fast, excited speech in Japanese; loud")
-    assert "Transcript (Japanese): きょうはいい天気ですね" in p
-    assert "On-screen text: SALE 50%" in p
-    assert "Audio notes: fast, excited speech in Japanese; loud" in p
-    assert "2-3 sentences" in p and "gist in English" in p and "Do not invent" in p
-    assert p.index("Transcript") < p.index("On-screen") < p.index("Audio notes") < p.index("Describe")
-
-
-def test_caption2_prompt_leaves_out_empty_parts():
-    p = ex.caption2_prompt("", None, "  ", None)
-    assert "Transcript" not in p and "On-screen" not in p and "Audio notes" not in p
-    assert "No transcript, on-screen text or audio notes." in p
-    assert "Transcript: hello" in ex.caption2_prompt("hello", None, None, None)   # no language known
-
-
-def test_transcript_is_truncated_at_a_word_boundary():
-    long = " ".join(f"word{i}" for i in range(400))
-    p = ex.caption2_prompt(long, "English", None, None)
-    line = next(l for l in p.splitlines() if l.startswith("Transcript"))
-    body = line.split("): ", 1)[1]
-    assert body.endswith(" ...") and len(body) <= ex.TRANSCRIPT_MAX_CHARS + 4
-    assert body[:-4].split()[-1] in {f"word{i}" for i in range(400)}      # no half word
-    cjk = "あ" * 2000                                                       # no spaces: hard cut
-    assert len(ex.shorten(cjk, 100)) == 104 and ex.shorten("short text", 100) == "short text"
+def test_caption2_uses_the_rich_prompt():
+    p = ex.caption2_prompt("hello", "English", None, "loud")
+    assert p == caption.rich_prompt("hello", "English", None, "loud")
+    assert ex.CAPTION2_MAX_NEW_TOKENS == caption.RICH_MAX_NEW_TOKENS == 160
 
 
 def test_variant_text_audio():
@@ -99,7 +78,7 @@ def test_caption2_never_touches_the_normal_caption(library, fake_captioner):
     assert out["clips"] == {"0": "Two people talk."} and out["max_new_tokens"] == 160
     prompt, tokens = fake_captioner.prompts[0]
     assert tokens == 160 and "Transcript (English): Hello there." in prompt
-    assert "Audio notes: " in prompt and prompt == out["prompts"]["0"]
+    assert "Sound facts:\n- speech in English" in prompt and prompt == out["prompts"]["0"]
     assert ex.load_caption2(cfg.folders.sidecars, sha) == {0: "Two people talk."}
 
 

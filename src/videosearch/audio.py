@@ -4,11 +4,15 @@ Nothing here is a model of meaning; it turns a few cheap measurements into short
 plain words that can be added to text (an embedding input, a caption prompt):
 
 * **Language**: the video's spoken language (from Whisper) as an English name.
+* **Singing or speech**: when the tagger says the vocals are sung (see `is_sung`), they are
+  described as "singing in <Language>" and no speech rate is computed.
 * **Speech rate**: Whisper word timestamps inside the clip. Characters per second
   for Japanese, Chinese and Korean (no spaces between words), words per second for
   other languages, over the time actually covered by speech (words closer than
   `RUN_GAP_S` form one run; pauses are not counted). Mapped to slow / normal / fast
-  / very fast with the per-family thresholds in `RATE_BANDS`.
+  / very fast with the per-family thresholds in `RATE_BANDS`. No label for little speech
+  (under `MIN_SPEECH_S` of speech or `MIN_UNITS` words/characters), and "slow" needs
+  `MIN_UNITS_SLOW`: short shouted lines with stretched words would read as "slow".
 * **Loudness**: ffmpeg `ebur128` on the clip's audio: integrated loudness (LUFS),
   loudness range (LU) and the highest momentary loudness (400 ms window).
   quiet / normal / loud from the integrated value (`QUIET_LUFS`, `LOUD_LUFS`).
@@ -19,7 +23,10 @@ plain words that can be added to text (an embedding input, a caption prompt):
 * **Sound tags**: an AudioSet tagger (AST, BSD-3-Clause) run on 16 kHz mono
   windows of up to 10 s; the highest probability per label over the windows is
   kept. A curated subset of AudioSet labels is mapped to plain words (`TAG_WORDS`);
-  generic ones (plain "Speech", "Inside, small room", noise) are dropped.
+  generic ones (plain "Speech", "Inside, small room", noise) are dropped. Alarm-like and
+  one-off sounds (`RARE_WORDS`: siren, explosion, gunshot, ...) need `RARE_THRESHOLD`
+  instead of `TAG_THRESHOLD`, because the tagger gives them mid-range scores on speech
+  and game sound effects.
 
 `notes` joins them: `fast, excited speech in Japanese; loud; laughter`.
 """
@@ -41,6 +48,7 @@ WINDOW_S = 10.0           # the tagger's native input is about 10.24 s
 MIN_WINDOW_S = 1.0        # a shorter tail window is dropped (unless it is all there is)
 MIN_AUDIO_S = 0.5         # shorter clips are not tagged
 TAG_THRESHOLD = 0.30      # AudioSet probability (sigmoid) a label needs to be kept
+RARE_THRESHOLD = 0.50     # the same for alarm-like and one-off sounds (`RARE_WORDS`)
 RAW_FLOOR = 0.05          # raw labels below this are not even returned by the tagger
 MAX_TAGS = 5              # tags in the notes
 
@@ -83,8 +91,9 @@ RATE_BANDS = {
 }
 RATE_LABELS = ("slow", "normal", "fast", "very fast")
 RUN_GAP_S = 0.6           # words closer than this belong to one stretch of speech
-MIN_SPEECH_S = 1.0        # less covered time than this: no rate
-MIN_UNITS = 3             # fewer characters/words than this: no rate
+MIN_SPEECH_S = 3.0        # less covered time than this: no rate (a short shout reads as "slow")
+MIN_UNITS = 6             # fewer characters/words than this: no rate
+MIN_UNITS_SLOW = 10       # "slow" needs this many: a few drawn-out words ("noooo") are not slow speech
 
 
 def rate_family(lang: str | None) -> str:
@@ -133,7 +142,7 @@ def speech_runs(words: list[dict], gap: float = RUN_GAP_S) -> list[tuple[float, 
 
 def speech_rate(words: list[dict], lang: str | None) -> dict:
     """`{units, unit, covered_s, rate, label}`; `rate`/`label` None when there is too little
-    speech to say anything (see `MIN_SPEECH_S`, `MIN_UNITS`)."""
+    speech to say anything (under `MIN_SPEECH_S` seconds or `MIN_UNITS` units)."""
     family = rate_family(lang)
     texts = [w["word"] for w in words]
     units = count_units(texts, lang)
@@ -142,7 +151,8 @@ def speech_rate(words: list[dict], lang: str | None) -> dict:
            "covered_s": round(covered, 2), "rate": None, "label": None}
     if covered >= MIN_SPEECH_S and units >= MIN_UNITS:
         out["rate"] = round(units / covered, 2)
-        out["label"] = rate_label(units / covered, family)
+        label = rate_label(units / covered, family)
+        out["label"] = None if label == "slow" and units < MIN_UNITS_SLOW else label
     return out
 
 
@@ -230,15 +240,24 @@ _TAG_GROUPS = {
 }
 TAG_WORDS = {label: word for word, labels in _TAG_GROUPS.items() for label in labels}
 SHOUT_WORDS = frozenset({"shouting", "screaming"})
+# Sounds that are rare in ordinary clips and that the tagger over-reports on speech, game
+# sound effects and music (measured: "Siren" 0.42 on a shouted line, "Gunshot" 0.33 on a
+# game clip). They need `RARE_THRESHOLD`. Common ones (laughter, music, crowd, applause,
+# screaming, cheering, singing, animals, body sounds) keep `TAG_THRESHOLD`.
+RARE_WORDS = frozenset({"siren", "explosion", "gunshot", "bang", "doorbell", "knocking", "slamming",
+                        "phone ringing", "car horn", "thunder", "beeping", "boing", "whoosh"})
 
 
-def select_tags(raw: dict[str, float], threshold: float = TAG_THRESHOLD) -> list[dict]:
-    """Curated tags above `threshold`, best first: `{tag, label, score}` (the highest-scoring
-    AudioSet label wins when several map to the same word)."""
+def select_tags(raw: dict[str, float], threshold: float = TAG_THRESHOLD,
+                rare_threshold: float = RARE_THRESHOLD) -> list[dict]:
+    """Curated tags above `threshold` (`rare_threshold` for `RARE_WORDS`), best first:
+    `{tag, label, score}` (the highest-scoring AudioSet label wins when several map to the
+    same word)."""
     best: dict[str, tuple[float, str]] = {}
     for label, p in raw.items():
         word = TAG_WORDS.get(label)
-        if word and p >= threshold and (word not in best or p > best[word][0]):
+        if word and p >= (max(threshold, rare_threshold) if word in RARE_WORDS else threshold) \
+                and (word not in best or p > best[word][0]):
             best[word] = (p, label)
     ranked = sorted(best.items(), key=lambda kv: -kv[1][0])
     return [{"tag": w, "label": lab, "score": round(float(p), 3)} for w, (p, lab) in ranked]
@@ -291,9 +310,30 @@ def load_tagger(device: str = "cuda") -> Tagger:
 
 # --------------------------------------------------------------------------- notes
 
+SPEECH_LABELS = ("Speech", "Male speech, man speaking", "Female speech, woman speaking",
+                 "Child speech, kid speaking", "Conversation", "Narration, monologue")
+SING_LABELS = ("Singing", "Male singing", "Female singing", "Child singing", "Choir", "Chant")
+SUNG_MIN = 0.60           # "Music" or a singing label at least this strong ...
+SUNG_SPEECH_RATIO = 0.5   # ... and the strongest speech label under this share of it
+
+
+def is_sung(raw: dict[str, float]) -> bool:
+    """The vocals are sung rather than spoken.
+
+    Whisper transcribes lyrics as if they were speech, so a song would get a speech rate and
+    "excited speech". The tagger tells them apart: sung when Music or a singing label is at
+    least `SUNG_MIN` and the strongest speech label (`SPEECH_LABELS`) is under
+    `SUNG_SPEECH_RATIO` of it. Speech over background music (commentary on a game, a voice over
+    a beat) keeps both labels high and stays speech: measured Music 0.8-0.9 with Speech
+    0.7-0.9 on those, against Music 0.94 and Speech under the 0.05 floor on a song."""
+    sing = max([raw.get(k, 0.0) for k in SING_LABELS] + [raw.get("Music", 0.0)])
+    speech = max(raw.get(k, 0.0) for k in SPEECH_LABELS)
+    return sing >= SUNG_MIN and speech < SUNG_SPEECH_RATIO * sing
+
+
 def is_energetic(speech: dict | None, tags: list[dict], loud: dict | None) -> bool:
     """Speech that is shouted or very energetic (heuristic, see the module docstring)."""
-    if speech is None:
+    if speech is None or speech.get("kind") == "singing":
         return False
     if any(t["tag"] in SHOUT_WORDS for t in tags):
         return True
@@ -306,19 +346,21 @@ def is_energetic(speech: dict | None, tags: list[dict], loud: dict | None) -> bo
 
 def build_notes(language: str | None, speech: dict | None, loud_label: str | None,
                 energetic: bool, tags: list[dict]) -> str:
-    """One line, e.g. `fast, excited speech in Japanese; loud; laughter`."""
+    """One line, e.g. `fast, excited speech in Japanese; loud; laughter` (sung vocals:
+    `singing in Japanese; loud; music`)."""
     parts = []
+    sung = speech is not None and speech.get("kind") == "singing"
     if speech is not None:
         adj = []
         if speech.get("label") and speech["label"] != "normal":
             adj.append(speech["label"])
         if energetic:
             adj.append("excited")
-        clause = (", ".join(adj) + " speech") if adj else "speech"
+        clause = "singing" if sung else (", ".join(adj) + " speech") if adj else "speech"
         parts.append(clause + (f" in {language}" if language else ""))
     if loud_label in ("quiet", "loud"):
         parts.append(loud_label)
-    parts.extend(t["tag"] for t in tags[:MAX_TAGS])
+    parts.extend(t["tag"] for t in tags[:MAX_TAGS] if not (sung and t["tag"] == "singing"))
     return "; ".join(parts)
 
 
@@ -328,9 +370,15 @@ def analyse_clip(tagger, samples: np.ndarray | None, transcript: dict, speech_la
     (None when the file has no audio stream)."""
     language = language_name(speech_lang)
     words = clip_words(transcript, start, end)
-    speech = speech_rate(words, speech_lang) if words else None
     loud = loudness(samples) if samples is not None else None
     raw = tagger.tag(samples) if samples is not None and tagger is not None else {}
+    speech = None
+    if words:
+        if is_sung(raw):
+            speech = {"kind": "singing", "units": count_units([w["word"] for w in words], speech_lang),
+                      "rate": None, "label": None}
+        else:
+            speech = {"kind": "speech", **speech_rate(words, speech_lang)}
     tags = select_tags(raw)
     energetic = is_energetic(speech, tags, loud)
     label = loudness_label(loud["integrated"]) if loud else None

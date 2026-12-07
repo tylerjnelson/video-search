@@ -5,7 +5,8 @@ Nothing here touches the default pipeline. Everything is written next to the sid
 
 * `caption2.json`: a second caption per clip. The captioner sees the same 8 frames as the
   normal caption plus, in the prompt, the clip's transcript (with its language name), the
-  on-screen text and the audio notes (`audio.json`). `captions.json` and `clips.caption`
+  on-screen text and the audio notes (`audio.json`) as short facts (`caption.rich_prompt`);
+  the output goes through `caption.clean_caption`. `captions.json` and `clips.caption`
   are never written.
 * `<variant>.npy` / `<variant>.json`: one vector per clip (float16, row = clip index) from
   the same frames as the normal embedding and a different text part (see `variant_text`),
@@ -42,18 +43,9 @@ log = logging.getLogger(__name__)
 
 EXP_DIR = "exp"
 VARIANTS = ("audio", "rich")
-CAPTION2_VERSION = "1"
-CAPTION2_MAX_NEW_TOKENS = 160
-TRANSCRIPT_MAX_CHARS = 700      # of the transcript given to the captioner
-OCR_MAX_CHARS = 300
+CAPTION2_VERSION = "2"          # 2: tightened prompt (caption.RICH_INSTRUCTION) and post-check
+CAPTION2_MAX_NEW_TOKENS = caption.RICH_MAX_NEW_TOKENS
 TEXT_FORMAT = "exp-text:v1"     # bump when `variant_text` changes
-
-CAPTION2_PROMPT = (
-    "Describe what happens in this video clip in 2-3 sentences for a search index: the people "
-    "or objects and their actions, what is being said (give the gist in English if the speech is "
-    "in another language), and the mood and energy. Only state what is supported by the frames, "
-    "the transcript, the on-screen text or the audio notes. Do not invent names, places or events."
-)
 
 
 class ExperimentError(ConfigError):
@@ -66,32 +58,8 @@ def exp_dir(sidecars: Path, sha: str) -> Path:
 
 # --------------------------------------------------------------------------- text
 
-def shorten(text: str | None, limit: int) -> str:
-    """Whitespace-normalised `text`, cut at a word boundary (or hard, for text without spaces)
-    to at most `limit` characters plus an ellipsis."""
-    text = " ".join((text or "").split())
-    if len(text) <= limit:
-        return text
-    cut = text[:limit]
-    if " " in cut[limit // 2:]:
-        cut = cut.rsplit(" ", 1)[0]
-    return cut.rstrip(" ,;:.") + " ..."
-
-
-def caption2_prompt(transcript: str | None, language: str | None, ocr_text: str | None,
-                    notes: str | None) -> str:
-    """The captioner's text prompt: what is known besides the frames, then the instruction."""
-    lines = []
-    speech = shorten(transcript, TRANSCRIPT_MAX_CHARS)
-    if speech:
-        lines.append(f"Transcript ({language}): {speech}" if language else f"Transcript: {speech}")
-    on_screen = shorten(ocr_text, OCR_MAX_CHARS)
-    if on_screen:
-        lines.append(f"On-screen text: {on_screen}")
-    if notes:
-        lines.append(f"Audio notes: {notes}")
-    context = "\n".join(lines) if lines else "No transcript, on-screen text or audio notes."
-    return f"Known about this clip besides the frames:\n{context}\n\n{CAPTION2_PROMPT}"
+def caption2_prompt(transcript, language, ocr_text, notes) -> str:
+    return caption.rich_prompt(transcript, language, ocr_text, notes)
 
 
 def variant_text(variant: str, transcript: str | None, ocr_text: str | None, language: str | None,
@@ -230,17 +198,23 @@ def run_caption2(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None =
     def process(captioner, v, clips):
         notes = load_notes(sidecars, v["sha256"])
         language = audio.language_name(v["speech_lang"])
-        out, prompts = {}, {}
+        out, prompts, raw, dropped = {}, {}, {}, {}
         for c in clips:
-            prompt = caption2_prompt(c["transcript"], language, c["ocr_text"], notes.get(c["idx"]))
-            out[str(c["idx"])] = caption.caption_clip(
+            note = notes.get(c["idx"])
+            prompt = caption2_prompt(c["transcript"], language, c["ocr_text"], note)
+            text = caption.caption_clip(
                 captioner, Path(v["path"]), c["start_s"], c["end_s"], prompt=prompt,
                 max_new_tokens=CAPTION2_MAX_NEW_TOKENS)
+            out[str(c["idx"])], removed = caption.clean_caption(
+                text, note, f"{c['transcript'] or ''} {c['ocr_text'] or ''}")
             prompts[str(c["idx"])] = prompt
+            if removed:
+                raw[str(c["idx"])], dropped[str(c["idx"])] = text, removed
         write_json(exp_dir(sidecars, v["sha256"]) / "caption2.json", {
             "version": CAPTION2_VERSION, "model": caption.MODEL, "frames": caption.FRAMES,
             "frame_max_side": caption.FRAME_MAX_SIDE, "max_new_tokens": CAPTION2_MAX_NEW_TOKENS,
-            "instruction": CAPTION2_PROMPT, "clips": out, "prompts": prompts,
+            "instruction": caption.RICH_INSTRUCTION, "clips": out, "prompts": prompts,
+            "uncleaned": raw, "dropped": dropped,
         })
         return len(clips)
 

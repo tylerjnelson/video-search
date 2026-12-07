@@ -187,3 +187,100 @@ def test_caption_stage_is_optional_and_last():
     stages = default_stages()
     assert [s.name for s in stages if s.optional] == ["caption"]
     assert isinstance(stages[-1], CaptionStage)
+
+
+# ------------------------------------------------------------------ rich caption prompt
+
+def test_rich_prompt_lists_inputs_and_sound_facts():
+    from videosearch import caption as cap
+
+    p = cap.rich_prompt("きょうはいい天気ですね", "Japanese", "SALE 50%", "fast, excited speech in Japanese; loud")
+    assert "Transcript (Japanese): きょうはいい天気ですね" in p
+    assert "On-screen text: SALE 50%" in p
+    assert "Sound facts:\n- fast, excited speech in Japanese\n- loud" in p        # facts, not prose
+    assert p.index("Transcript") < p.index("On-screen") < p.index("Sound facts") < p.index("Rules")
+    for rule in ("2-3 sentences", "only what is visible", "summarising the transcript",
+                 "in English if it is in another language", "only as the sound facts say it",
+                 "say nothing about how it sounds or about the mood", "Do not name people, apps, games or brands",
+                 "Never mention the transcript"):
+        assert rule in p
+
+
+def test_rich_prompt_without_notes_says_none():
+    from videosearch import caption as cap
+
+    p = cap.rich_prompt("", None, "  ", None)
+    assert "Transcript" not in p and "On-screen text" not in p
+    assert "Sound facts: none" in p and "- " not in p.split("Rules:")[0]
+    assert "Sound facts: none" in cap.rich_prompt("hi", None, None, "")
+    assert "Transcript: hello" in cap.rich_prompt("hello", None, None, None)       # no language known
+
+
+def test_rich_prompt_shortens_long_transcripts_at_a_word_boundary():
+    from videosearch import caption as cap
+
+    long = " ".join(f"word{i}" for i in range(400))
+    line = next(l for l in cap.rich_prompt(long, "English", None, None).splitlines()
+                if l.startswith("Transcript"))
+    body = line.split("): ", 1)[1]
+    assert body.endswith(" ...") and len(body) <= cap.TRANSCRIPT_MAX_CHARS + 4
+    assert body[:-4].split()[-1] in {f"word{i}" for i in range(400)}
+    assert len(cap.shorten("あ" * 2000, 100)) == 104 and cap.shorten("short text", 100) == "short text"
+
+
+def test_clean_caption_drops_sentences_about_the_inputs():
+    from videosearch import caption as cap
+
+    text = ("Two men talk outside. The on-screen text and audio notes indicate a fast-paced chat. "
+            "According to the transcript, they argue. A car passes.")
+    out, dropped = cap.clean_caption(text, "")
+    assert out == "Two men talk outside. A car passes." and len(dropped) == 2
+    assert cap.clean_caption("A man waves.", "") == ("A man waves.", [])
+    # all sentences meta: nothing would be left, so the text stays (and is still reported)
+    out, dropped = cap.clean_caption("The transcript says hello.", "")
+    assert out == "The transcript says hello." and dropped == ["The transcript says hello."]
+
+
+def test_clean_caption_mood_only_as_the_notes_say():
+    from videosearch import caption as cap
+
+    text = "A man sits at a screen. The mood is tense and the voice is loud and forceful. It is fast-paced."
+    out, dropped = cap.clean_caption(text, "")                    # empty notes: nothing about how it sounds
+    assert out == "A man sits at a screen." and len(dropped) == 2
+    # notes say slow and loud: pace and loudness may be stated, mood still may not
+    out, dropped = cap.clean_caption("A man talks. His voice is loud. The pace is slow. The mood is tense.",
+                                     "slow speech in English; loud")
+    assert out == "A man talks. His voice is loud. The pace is slow." and dropped == ["The mood is tense."]
+    # notes say slow: "fast-paced" contradicts them
+    assert cap.clean_caption("A man talks. A fast-paced chat.", "slow speech in English")[0] == "A man talks."
+    # excited is stated in the notes: energy may be mentioned
+    assert cap.clean_caption("He speaks with energy.", "excited speech in English") == \
+        ("He speaks with energy.", [])
+    assert cap.clean_caption("A man talks. He looks surprised.", "excited speech")[0] == "A man talks."
+
+
+def test_clean_caption_guessed_names():
+    from videosearch import caption as cap
+
+    text = "A chat screen shows voice messages. A WhatsApp chat is open. The player is called Kenny."
+    out, dropped = cap.clean_caption(text, "speech in English", "hello Kenny 8:21 AM")
+    assert out == "A chat screen shows voice messages. The player is called Kenny."
+    assert dropped == ["A WhatsApp chat is open."]
+    # names from the on-screen text, the language of the notes and quoted text are fine
+    assert cap.clean_caption('The text reads "Hello World". He speaks Arabic.', "speech in Arabic")[1] == []
+    assert cap.clean_caption("The uploader is Jamaican.", "", "my Jamaican uncle")[1] == []
+
+
+def test_clean_caption_removes_loops_and_cut_off_sentences():
+    from videosearch import caption as cap
+
+    loop = ("A game is shown. The player is wearing a red shirt. The game is being played in a virtual "
+            "environment. The game is being played in a virtual environment with a green field. "
+            "The player is wearing a red shirt and a cap. The player is moving around the")
+    out, dropped = cap.clean_caption(loop, "")
+    assert out == ("A game is shown. The player is wearing a red shirt. The game is being played in a "
+                   "virtual environment.")
+    assert len(dropped) == 3                      # the repeat, the near repeat and the cut-off tail
+    many = " ".join(f"Thing number {w} sits there." for w in ("one", "two", "three", "four", "five", "six"))
+    assert len(cap.clean_caption(many, "")[0].split(". ")) <= cap.MAX_SENTENCES
+    assert cap.RICH_MAX_NEW_TOKENS == 160
