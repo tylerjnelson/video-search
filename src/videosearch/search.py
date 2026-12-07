@@ -188,6 +188,10 @@ class Searcher:
         self.reranker = reranker      # hook: (query, merged rows) -> reordered rows; off by default
         self.last_used: float | None = None   # time.time() of the last search
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
+        # Hooks for the evaluation harness (see eval.py); the service leaves them alone.
+        self.retrievers = frozenset({"vector", "keyword"})   # which retrievers take part
+        self.matrix_override: np.ndarray | None = None       # replaces the clip vectors (rows as `_ids`)
+        self.query_cache: dict[str, np.ndarray] | None = None  # memoises query vectors when a dict
         self._embedder = None
         self._model_lock = threading.Lock()
         self._data_lock = threading.Lock()   # keeps refresh() from swapping the arrays mid-search
@@ -263,6 +267,14 @@ class Searcher:
             self.device = device
 
     def _query_vector(self, query: str) -> np.ndarray:
+        if self.query_cache is not None and query in self.query_cache:
+            return self.query_cache[query]
+        vec = self._embed_query(query)
+        if self.query_cache is not None:
+            self.query_cache[query] = vec
+        return vec
+
+    def _embed_query(self, query: str) -> np.ndarray:
         with self._model_lock:
             if self._embedder is None:
                 t0 = time.perf_counter()
@@ -298,11 +310,12 @@ class Searcher:
     # ---- retrievers
 
     def _vector_ranking(self, query: str, lang: str | None) -> _Vec:
-        if not len(self._ids):
+        if not len(self._ids) or "vector" not in self.retrievers:
             return _Vec([], np.zeros(0, dtype=np.float32), {}, None)
         q = self._query_vector(query)
         with self._data_lock:
-            ids, matrix, pos = self._ids, self._matrix, self._pos
+            ids, pos = self._ids, self._pos
+            matrix = self._matrix if self.matrix_override is None else self.matrix_override
             if q.shape[0] != matrix.shape[1]:
                 raise RuntimeError("query vector size does not match the index")
             scores = np.empty(len(ids), dtype=np.float32)
@@ -413,9 +426,12 @@ class Searcher:
         con, own = self._connect()
         try:
             t = time.perf_counter()
-            word = self._fts_ranking(con, "clips_fts", word_expr, lang)
-            tri = self._fts_ranking(con, "clips_fts_tri", tri_expr, lang)
-            word, tri = self._gate(con, parts, word, tri)
+            if "keyword" in self.retrievers:
+                word = self._fts_ranking(con, "clips_fts", word_expr, lang)
+                tri = self._fts_ranking(con, "clips_fts_tri", tri_expr, lang)
+                word, tri = self._gate(con, parts, word, tri)
+            else:
+                word, tri = [], []
             self.timings["keyword"] = time.perf_counter() - t
 
             merged = self._merge(vec.ranked, word, tri)

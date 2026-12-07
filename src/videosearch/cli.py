@@ -252,6 +252,42 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_eval(args: argparse.Namespace) -> int:
+    from . import eval as ev
+    from .search import Searcher
+
+    names = [n for part in (args.variants or list(ev.VARIANTS)) for n in part.split(",") if n]
+    unknown = [n for n in names if n not in ev.VARIANTS]
+    if unknown:
+        raise ConfigError(f"unknown variant(s): {', '.join(unknown)} "
+                          f"(available: {', '.join(ev.VARIANTS)})")
+    cfg = load_config(args.config)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        queries, errors = ev.load_query_file(args.file, con)
+    finally:
+        con.close()
+    for e in errors:
+        print(f"{args.file}: {e}", file=sys.stderr)
+    if not queries:
+        raise ConfigError("no usable queries in the file")
+    searcher = Searcher.from_config(cfg, device="cpu" if args.cpu else "cuda")
+    variants = [ev.VARIANTS[n] for n in dict.fromkeys(names)]
+    report = ev.run(searcher, queries, variants)
+    print(f"{len(queries)} queries ({len(errors)} skipped), {searcher.clip_count} clips\n")
+    print(ev.format_summary(report))
+    first = next(iter(report))
+    print(f"\nPer query ({first}):\n")
+    print(ev.format_queries(report[first]["queries"]))
+    if args.json:
+        out = {"file": str(args.file), "skipped": [{"line": e.line, "message": e.message}
+                                                    for e in errors], "variants": report}
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, indent=2)
+        print(f"\nwrote {args.json}")
+    return 0
+
+
 def check_loopback(host: str) -> None:
     """The service has no login, so it only listens on the loopback interface."""
     import ipaddress
@@ -370,6 +406,15 @@ def build_parser() -> argparse.ArgumentParser:
     sea.add_argument("--cpu", action="store_true", help="embed the query on the CPU")
     sea.add_argument("--json", action="store_true", help="print results as JSON")
     sea.set_defaults(func=cmd_search)
+
+    evl = sub.add_parser("eval", help="measure search quality on a file of queries with known answers")
+    evl.add_argument("file", help="query file (see eval/queries.example.txt)")
+    evl.add_argument("--variants", nargs="+", metavar="NAME",
+                     help="variants to compare (default: hybrid, vector, keyword, hybrid_equal); "
+                          "the per-query table is for the first one")
+    evl.add_argument("--json", metavar="PATH", help="write all results as JSON")
+    evl.add_argument("--cpu", action="store_true", help="embed the queries on the CPU")
+    evl.set_defaults(func=cmd_eval)
 
     srv = sub.add_parser("serve", help="run the local search service (API and web page)")
     srv.add_argument("--host", help="loopback address to listen on (default from config)")

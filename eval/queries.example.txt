@@ -1,0 +1,23 @@
+# Search evaluation queries. One per line:
+#
+#   query text | expected video
+#
+# The expected video is any distinctive part of its file name. Case, quotes, apostrophes and
+# other punctuation are ignored when matching. If several videos are right answers, separate
+# them with ";":
+#
+#   a dog catching a frisbee | beach_dog ; park_dog
+#
+# Optional: start a line with a type and a colon. Types: descriptive (the default), spoken,
+# text (on-screen text), exact (a name or quoted string), nonenglish.
+#
+#   spoken: someone explaining how to fold a paper boat | origami_boat
+#
+# Lines starting with # and blank lines are ignored. Write queries the way you would really
+# search. Copy this file to local/eval/queries.txt (git-ignored) and use your own file names.
+
+a person riding a bicycle through a city | city_ride
+waves crashing on a rocky beach | coast_walk
+spoken: someone counting down from ten | countdown
+text: a sign that says "open late" | night_market
+exact: "Chapter 3" | lecture_03 ; lecture_03_copy

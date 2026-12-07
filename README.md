@@ -42,6 +42,13 @@ Stopping early: `--until 07:00` stops the run at that time (the next 07:00), and
 - `--lang ja` keeps videos whose speech or on-screen text language is `ja`. Duplicate records are not listed; the original is shown instead.
 - The query embedder loads on the GPU by default; `--cpu` uses the CPU (slower, but does not need the GPU). `--json` prints every field, including per-retriever ranks and timings.
 
+## Evaluation
+`videosearch eval QUERIES.txt [--variants hybrid vector keyword hybrid_equal] [--json PATH] [--cpu]` runs a file of queries with known answers and prints Recall@1/5/10 and MRR (overall and per query type), plus how many results the relevance cutoff leaves on the page and how many of them are right. The query model loads once; variants are compared on the same query vectors. The per-query table is for the first variant listed.
+
+- **Query file:** one query per line, `query text | expected ; alternative`; `#` comments and blank lines are ignored; an optional type prefix (`spoken:`, `text:`, `exact:`, `nonenglish:`; default `descriptive`). The expected video is a distinctive part of its file name, matched case-insensitively and ignoring punctuation and quote style (against the name at arrival and the current name). A pattern that matches no video, or several different ones, is reported with its line number and that query is skipped. See `eval/queries.example.txt`; keep your own file in `local/` (git-ignored).
+- **Metrics:** ranks are per video in page order. The rank of the first correct video is taken with the cutoff off (so recall is not hidden by it); "kept" is the share of queries whose correct video survives the cutoff, "prec" the share of shown results (first 20, cutoff on) that are correct, "wrong" the mean number of wrong videos shown.
+- **Variants:** `hybrid` (current defaults), `vector`, `keyword`, `hybrid_equal` (keyword weight 1.0). `eval.Variant` can also carry its own vector matrix and a rerank function, which is where embedding-level experiments plug in.
+
 ## Service
 `videosearch serve [--host H] [--port N] [-v]` starts the local service (default `127.0.0.1:8700`, from `[search]` in `config.toml`). It keeps the index and the query model in memory, runs ingest and back-fill jobs, and serves the JSON API and, at `/`, the web page (see Web page).
 
