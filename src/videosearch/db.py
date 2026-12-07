@@ -137,6 +137,10 @@ MIGRATIONS: list[str] = [
         SELECT c.id, c.transcript, c.ocr_text, c.caption, v.orig_name
         FROM clips c JOIN videos v ON v.id = c.video_id;
     """,
+    # 2 -> 3: English translation of non-English speech per clip (not in the keyword indexes)
+    """
+    ALTER TABLE clips ADD COLUMN translation TEXT;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

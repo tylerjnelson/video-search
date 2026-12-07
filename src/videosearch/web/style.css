@@ -59,6 +59,7 @@ input, select { background: var(--panel); border: 1px solid var(--border); borde
 .time { font-variant-numeric: tabular-nums; color: var(--muted); }
 .caption { margin: .2rem 0; color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
 .snippet { margin: .2rem 0; overflow-wrap: anywhere; }
+.translation { margin: .2rem 0; overflow-wrap: anywhere; }
 mark { background: var(--mark); color: var(--mark-text); border-radius: 2px; padding: 0 .1em; }
 .meta { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .3rem 0; font-size: .82rem; color: var(--muted); }
 .badge { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 0 .5rem; font-size: .78rem; color: var(--muted); }

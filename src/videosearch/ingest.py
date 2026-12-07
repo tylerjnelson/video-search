@@ -7,7 +7,7 @@ Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (audio, caption, embed) can be back-filled on files
+changed after files were ingested (translate, audio, caption, embed) can be back-filled on files
 already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
@@ -182,11 +182,64 @@ class SegmentStage(Stage):
                   video.path.name, method, len(cuts), len(clips))
 
 
+class TranslateStage(Stage):
+    """English text for non-English speech; writes `translation.json` and `clips.translation`.
+
+    Uses Whisper's `translate` task (`transcribe.TRANSLATE_MODEL`) on the audio, with the
+    language forced to the one found at transcription. Videos whose speech is English, unknown
+    or empty get an empty result and never decode audio or load the model. The model loads on
+    the first video that needs it. The translation is part of the embedding text, so redoing
+    this stage redoes `embed`; it is not in the keyword indexes.
+    """
+
+    name = "translate"
+    version = "1"
+    backfillable = True
+    needs = ("transcribe", "segment")
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def unload(self) -> None:
+        self.model = None
+        _free_gpu()
+
+    def _model(self):
+        if self.model is None:
+            self.model = (self._factory or transcribe.load_model)(transcribe.TRANSLATE_MODEL)
+        return self.model
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        lang = con.execute("SELECT speech_lang FROM videos WHERE id=?", (video.id,)).fetchone()[0]
+        clips = _clips(con, video.id)
+        rows = con.execute("SELECT idx, transcript FROM clips WHERE video_id=?", (video.id,))
+        has_speech = any((r["transcript"] or "").strip() for r in rows)
+        segments: list[dict] = []
+        texts = {idx: "" for idx, _, _ in clips}
+        language = audio.language_name(lang)
+        if has_speech and language not in (None, "English"):
+            segments = transcribe.translate(
+                self._model(), transcribe.extract_audio(video.path), lang)
+            texts = transcribe.translated_clips(segments, clips)
+        write_json(video.sidecars / "translation.json", {
+            "version": self.version, "model": transcribe.TRANSLATE_MODEL, "language": lang,
+            "segments": segments, "clips": {str(i): t for i, t in texts.items()},
+        })
+        con.executemany(
+            "UPDATE clips SET translation=? WHERE video_id=? AND idx=?",
+            [(t or None, video.id, i) for i, t in texts.items()],
+        )
+        log.debug("translate %s: %s, %d clip(s) translated", video.path.name, lang,
+                  sum(1 for t in texts.values() if t))
+
+
 class OcrStage(Stage):
     """On-screen text per clip and text language; writes `ocr.json`."""
 
     name = "ocr"
     version = "2"  # 2: Han, kana and Hangul weigh more toward the text-language minimum
+    needs = ("probe", "transcribe", "segment")  # not the translation
 
     def __init__(self, reader_factory=None):
         self._factory = reader_factory
@@ -216,6 +269,7 @@ class ThumbStage(Stage):
 
     name = "thumbs"
     version = "1"
+    needs = ("probe", "transcribe", "segment")  # not the translation
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         rows = []
@@ -327,8 +381,8 @@ class CaptionStage(Stage):
 class EmbedStage(Stage):
     """One vector per clip from its frames plus the clip's text (`embed.clip_text`).
 
-    The text is the visual caption, the audio notes, the speech (with its language) and
-    the on-screen text. Writes `embed.npy` (float16, one row per clip index) and
+    The text is the visual caption, the audio notes, the speech (with its language and, for
+    non-English speech, its English translation) and the on-screen text. Writes `embed.npy` (float16, one row per clip index) and
     `embed.json`, and the `clip_vec` rows. The version includes a hash of the model,
     preprocessing and text-format settings, so changing them re-embeds on back-fill.
     """
@@ -336,7 +390,7 @@ class EmbedStage(Stage):
     name = "embed"
     version = f"2-{embed.settings_hash()}"
     backfillable = True
-    needs = ("probe", "transcribe", "segment", "ocr", "audio", "caption")
+    needs = ("probe", "transcribe", "segment", "translate", "ocr", "audio", "caption")
 
     def __init__(self, model_factory=None):
         self._factory = model_factory
@@ -354,14 +408,14 @@ class EmbedStage(Stage):
         language = audio.language_name(row["speech_lang"])
         notes = audio.load_notes(video.sidecars)
         rows = con.execute(
-            "SELECT id, idx, start_s, end_s, transcript, ocr_text, caption FROM clips "
+            "SELECT id, idx, start_s, end_s, transcript, translation, ocr_text, caption FROM clips "
             "WHERE video_id=? ORDER BY idx", (video.id,)).fetchall()
         vectors, info = [], {}
         for r in rows:
             vec, n, shortened = embed.embed_clip(
                 self.model, video.path, r["start_s"], r["end_s"], row["fps"],
                 embed.clip_text(r["caption"], notes.get(r["idx"]), r["transcript"], language,
-                                r["ocr_text"]))
+                                r["ocr_text"], r["translation"]))
             vectors.append(vec)
             info[str(r["idx"])] = {"frames": n, "text_shortened": shortened}
         arr = np.stack(vectors).astype(np.float16)
@@ -379,9 +433,10 @@ class EmbedStage(Stage):
 
 def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
-    # OCR, thumbnails, audio notes, captions and embeddings work per clip, so they run after
-    # segmentation. The embedding text holds the caption and the audio notes, so it comes last.
-    return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage(), ThumbStage(),
+    # Translation, OCR, thumbnails, audio notes, captions and embeddings work per clip, so they
+    # run after segmentation. The embedding text holds the translation, caption and audio notes,
+    # so it comes last.
+    return [ProbeStage(), TranscribeStage(), SegmentStage(), TranslateStage(), OcrStage(), ThumbStage(),
             AudioStage(), CaptionStage(), EmbedStage()]
 
 
@@ -869,7 +924,7 @@ class Ingest:
 
     def upgrade(self, limit: int | None = None) -> UpgradeResult:
         """Bring library files up to date: run every out-of-date back-fillable stage, in
-        pipeline order (audio, caption, embed), on the first `limit` out-of-date files.
+        pipeline order (translate, audio, caption, embed), on the first `limit` out-of-date files.
 
         Each model loads once per stage. A file where a stage failed skips its later stages
         (they would build on stale output) and is tried again on the next upgrade."""

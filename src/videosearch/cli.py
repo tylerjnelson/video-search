@@ -230,6 +230,29 @@ def cmd_audio(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def cmd_translate(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "translate")
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).backfill("translate", limit=args.limit or None)
+    finally:
+        con.close()
+        lock.release()
+    print(f"translated {r.done} video(s), failed {r.failed}, missing from library "
+          f"{r.missing}, left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     from .ingest import Ingest
 
@@ -297,10 +320,13 @@ def _mmss(seconds: float) -> str:
     return f"{s // 60}:{s % 60:02d}"
 
 
-def _one_line(r, width: int = 110) -> str:
-    text = r.snippet if r.snippet_is_match else (r.caption or r.snippet or "")
+def _one_line_text(text: str, width: int = 110) -> str:
     text = " ".join(text.split())
     return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def _one_line(r, width: int = 110) -> str:
+    return _one_line_text(r.snippet if r.snippet_is_match else (r.caption or r.snippet or ""), width)
 
 
 def cmd_search(args: argparse.Namespace) -> int:
@@ -332,6 +358,8 @@ def cmd_search(args: argparse.Namespace) -> int:
         line = _one_line(r)
         if line:
             print(f"      {line}")
+        if r.translation:
+            print(f"      English: {_one_line_text(r.translation)}")
     return 0
 
 
@@ -486,8 +514,15 @@ def build_parser() -> argparse.ArgumentParser:
     aud.add_argument("-v", "--verbose", action="store_true", help="debug output")
     aud.set_defaults(func=cmd_audio)
 
+    trn = sub.add_parser("translate", help="add missing English translations of non-English speech "
+                                           "to library files")
+    trn.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    trn.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+    trn.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    trn.set_defaults(func=cmd_translate)
+
     upg = sub.add_parser("upgrade", help="bring library files up to date: run the out-of-date "
-                                         "audio, caption and embed stages, in that order")
+                                         "translate, audio, caption and embed stages, in that order")
     upg.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     upg.add_argument("-v", "--verbose", action="store_true", help="debug output")

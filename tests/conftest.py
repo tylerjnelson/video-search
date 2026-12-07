@@ -44,12 +44,41 @@ class FakeWhisper:
         return iter(segs), NS(language=self.language, language_probability=self.prob)
 
 
+class FakeTranslator:
+    """Stands in for Whisper's translate task (the large model) so tests never load it."""
+
+    def __init__(self, segments=(("Hello there.", 0.0, 0.8),)):
+        self.segments = segments
+        self.loads = 0
+        self.calls = []  # keyword arguments of each transcribe call
+
+    def transcribe(self, audio, **kwargs):
+        from types import SimpleNamespace as NS
+
+        self.calls.append(kwargs)
+        segs = [NS(start=start, end=end, text=" " + text) for text, start, end in self.segments]
+        return iter(segs), NS(language=kwargs.get("language"), language_probability=1.0)
+
+
 @pytest.fixture(autouse=True)
-def fake_whisper(monkeypatch):
-    """Default stages get a fake Whisper; tests can change its output."""
+def fake_whisper(monkeypatch, fake_translator):
+    """Default stages get a fake Whisper (and fake translator for the large model); tests can
+    change their output."""
     fake = FakeWhisper()
-    monkeypatch.setattr("videosearch.transcribe.load_model", lambda: fake)
+
+    def load(name=None):
+        if name == "large-v3":
+            fake_translator.loads += 1
+            return fake_translator
+        return fake
+
+    monkeypatch.setattr("videosearch.transcribe.load_model", load)
     return fake
+
+
+@pytest.fixture
+def fake_translator():
+    return FakeTranslator()
 
 
 class FakeReader:

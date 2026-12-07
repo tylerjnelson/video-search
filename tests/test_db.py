@@ -2,6 +2,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+import sqlite_vec
 
 from videosearch import db
 from videosearch.cli import main
@@ -66,3 +67,19 @@ def test_cli_init_and_status(config_file: Path, capsys):
 def test_cli_reports_missing_config(tmp_path: Path, capsys):
     assert main(["-c", str(tmp_path / "nope.toml"), "status"]) == 2
     assert "not found" in capsys.readouterr().err
+
+
+def test_migration_adds_the_nullable_translation_column(tmp_path: Path):
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path, isolation_level=None)
+    con.enable_load_extension(True)
+    sqlite_vec.load(con)
+    for version in range(2):                       # a database from before the column existed
+        con.executescript(f"BEGIN;\n{db.MIGRATIONS[version]}\nPRAGMA user_version = {version + 1};\nCOMMIT;")
+    con.execute("INSERT INTO videos(sha256, path, orig_name, size, mtime) VALUES ('s', 'p', 'n', 1, 0)")
+    con.execute("INSERT INTO clips(video_id, idx, start_s, end_s) VALUES (1, 0, 0, 1)")
+    con.close()
+    con = db.connect(path)
+    assert db.schema_version(con) == db.SCHEMA_VERSION
+    assert "translation" in {r[1] for r in con.execute("PRAGMA table_info(clips)")}
+    assert con.execute("SELECT translation FROM clips").fetchone()[0] is None

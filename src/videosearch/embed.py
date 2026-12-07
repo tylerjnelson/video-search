@@ -3,7 +3,8 @@
 Each clip is embedded from its frames plus its text in one pass, giving one
 L2-normalised 2048-d vector. Frames come from ffmpeg at 2 fps (at most 32, long side
 at most 768 px). The text (`clip_text`) is the visual caption, the audio notes, the
-speech with its language and the on-screen text. The file name is not embedded: it is
+speech with its language (plus an English translation of non-English speech) and the
+on-screen text. The file name is not embedded: it is
 searched through the keyword index.
 
 Vectors are also written to a sidecar (`embed.npy`, float16, one row per clip
@@ -34,7 +35,7 @@ MAX_LENGTH = 8192         # model input cap, in tokens
 TEXT_MAX_TOKENS = 1500    # 32 frames take ~5.8k tokens; this leaves room for the rest
 DOC_INSTRUCTION = "Represent the user's input."
 QUERY_INSTRUCTION = "Retrieve videos relevant to the query."
-TEXT_FORMAT = "composed-nosum:v1"  # bump when the layout of `clip_text` changes
+TEXT_FORMAT = "composed-wtr:v1"  # bump when the layout of `clip_text` changes
 
 
 def settings() -> dict:
@@ -62,12 +63,13 @@ def frame_count(duration: float, src_fps: float | None) -> int:
 
 
 def clip_text(caption: str | None, notes: str | None, transcript: str | None,
-              language: str | None, ocr_text: str | None) -> str:
+              language: str | None, ocr_text: str | None, translation: str | None = None) -> str:
     """The text part of a clip's embedding input, one line per part, empty parts left out:
 
         Description: <visual caption>
         Audio: <audio notes>
         Speech (<Language>): <transcript>      (`Speech: ...` when the language is unknown)
+        Speech (English translation): <translation>   (non-English speech only)
         On-screen text: <on-screen text>
     """
     parts = []
@@ -78,6 +80,8 @@ def clip_text(caption: str | None, notes: str | None, transcript: str | None,
     if transcript and transcript.strip():
         label = f"Speech ({language})" if language else "Speech"
         parts.append(f"{label}: {transcript.strip()}")
+        if translation and translation.strip():
+            parts.append(f"Speech (English translation): {translation.strip()}")
     if ocr_text and ocr_text.strip():
         parts.append(f"On-screen text: {ocr_text.strip()}")
     return "\n".join(parts)

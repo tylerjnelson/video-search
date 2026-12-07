@@ -98,6 +98,18 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     assert plain["clip_id"] == lib.c0 and plain["snippet"] == "the quick brown fox"
 
 
+def test_search_returns_the_english_translation_of_the_clip(cfg, lib):
+    con = db.connect(cfg.folders.db_path)
+    con.execute("UPDATE clips SET translation='good day everyone' WHERE id=?", (lib.c2,))
+    con.close()
+    client, _ = make_client(cfg)
+    hits = {r["clip_id"]: r for r in client.get(
+        "/api/search", params={"q": "guten tag", "all": 1}).json()["results"]}
+    assert hits[lib.c2]["translation"] == "good day everyone"
+    plain = client.get("/api/search", params={"q": "quick brown fox", "all": 1}).json()["results"][0]
+    assert plain["clip_id"] == lib.c0 and plain["translation"] is None
+
+
 def test_search_cutoff_empty_shape_and_all_param(cfg, lib):
     client, _ = make_client(cfg)
     body = client.get("/api/search", params={"q": "nothing like this"}).json()
@@ -219,6 +231,12 @@ def test_page_has_no_skip_captions_and_has_the_upgrade_button():
     assert "kip captions" not in html and "opt-skip" not in html + js and "skip_captions" not in js
     assert 'id="btn-upgrade"' in html and "/api/upgrade" in js
     assert "Upgrade library (" in js and "out of date" in js
+
+
+def test_page_shows_the_translation_as_text_only():
+    js = (WEB / "app.js").read_text(encoding="utf-8")
+    line = next(l for l in js.splitlines() if "r.translation" in l)
+    assert '"English: " + r.translation' in line and "innerHTML" not in line
 
 
 def test_web_assets_are_in_the_package():
@@ -379,7 +397,7 @@ def test_status_counts_inbox_and_out_of_date(cfg, lib):
     assert s["library"]["videos"] == 2 and s["library"]["duplicates"] == 1
     assert s["library"]["clips"] == 3 and s["library"]["searchable_clips"] == 3
     # no stage records in this fixture: every stage is out of date for both videos
-    assert s["out_of_date"] == {"audio": {"videos": 2}, "caption": {"videos": 2},
+    assert s["out_of_date"] == {"translate": {"videos": 2}, "audio": {"videos": 2}, "caption": {"videos": 2},
                                 "embed": {"videos": 2, "clips": 3}, "videos": 2}
     assert "missing" not in s
     assert s["model"] == {"loaded": False, "device": "cuda"}
@@ -604,7 +622,7 @@ def test_real_ingest_job_then_searchable(cfg, media):
     assert client.get(found[0]["thumbnail"]).status_code == 200
     s = client.get("/api/status").json()
     assert s["inbox"]["ready"] == 0 and s["library"]["videos"] == 1
-    assert s["out_of_date"] == {"audio": {"videos": 0}, "caption": {"videos": 0},
+    assert s["out_of_date"] == {"translate": {"videos": 0}, "audio": {"videos": 0}, "caption": {"videos": 0},
                                 "embed": {"videos": 0, "clips": 0}, "videos": 0}
     listed = client.get("/api/jobs", params={"limit": 5}).json()["jobs"]
     assert listed[0]["kind"] == "ingest" and listed[0]["status"] == "done"

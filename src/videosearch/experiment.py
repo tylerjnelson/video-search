@@ -33,7 +33,8 @@ Variants:
   Description line; `composed_nosum` is `composed` without the Speech summary line (it needs only
   `caption_visual.json` and `audio.json`); since it was adopted, it is the text of the default
   pipeline (`embed.clip_text`), and the same text with the library's own captions is what `embed` writes; `composed_tr` replaces the summary by `Speech summary
-  (English): ...` from `speech_tr.json` (non-English speech only); `composed_wtr` and
+  (English): ...` from `speech_tr.json` (non-English speech only); `composed_wtr` (since it was adopted, the text of the default
+  pipeline, with the library's own translation) and
   `composed_wtr_turbo` are `composed_nosum` plus a line `Speech (English translation): ...` right
   after the `Speech (<Language>)` line, from the two Whisper translations above.
 
@@ -104,9 +105,7 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
         gist = f"Speech summary (English): {summary.strip()}" if summary and summary.strip() else None
         parts = [desc, gist, audio_line, speech, on_screen]
     elif variant in WTR_FILES:
-        desc = f"Description: {visual.strip()}" if visual and visual.strip() else None
-        english = f"Speech (English translation): {wtr.strip()}" if wtr and wtr.strip() else None
-        parts = [desc, audio_line, speech, english if speech else None, on_screen]
+        return embed.clip_text(visual, notes, transcript, language, ocr_text, wtr)
     elif variant == "composed_nosum":      # what the default pipeline embeds
         return embed.clip_text(visual, notes, transcript, language, ocr_text)
     elif variant in ("composed", "composed_novis"):

@@ -142,6 +142,7 @@ class VideoResult:
     score: float                    # RRF score of the best clip
     ranks: dict[str, int | None]    # per-retriever rank of the best clip
     similarity: float | None = None  # raw cosine of the query and the best clip (None: no vector)
+    translation: str | None = None   # English text of the best clip's non-English speech
     more_matches: list[ClipHit] = field(default_factory=list)
     more_total: int = 0
 
@@ -513,6 +514,7 @@ class Searcher:
                 speech_lang=c["speech_lang"], text_lang=c["text_lang"],
                 has_duplicates=bool(dups.get(vid)), duplicates=dups.get(vid, []),
                 score=best.score, ranks=best.ranks, similarity=best.similarity,
+                translation=c["translation"],
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
                                       r.score, r.ranks, r.similarity) for r in rest[:MORE_MATCHES]],
                 more_total=len(rest)))
@@ -525,8 +527,8 @@ class Searcher:
             part = clip_ids[i:i + 500]
             q = ",".join("?" * len(part))
             for r in con.execute(
-                    "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.ocr_text, c.caption, "
-                    "c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
+                    "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
+                    "c.caption, c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
                     f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
                     "AND v.status='done' AND v.duplicate_of IS NULL", part):
                 out[r["id"]] = r

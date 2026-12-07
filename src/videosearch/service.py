@@ -110,7 +110,7 @@ class JobManager:
     # ---- control
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None) -> dict:
-        """Start `kind` ("ingest", "upgrade", "embed", "caption" or "audio"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "upgrade", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
@@ -216,7 +216,7 @@ class _Options(BaseModel):
 
 
 class BackfillOptions(_Options):
-    stage: Literal["embed", "caption", "audio"]
+    stage: Literal["embed", "caption", "audio", "translate"]
 
 
 # --------------------------------------------------------------------------- app
@@ -359,7 +359,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
 
     @app.post("/api/upgrade")
     def api_upgrade(opts: _Options | None = None):
-        """Run the out-of-date audio, caption and embed stages on library files."""
+        """Run the out-of-date translate, audio, caption and embed stages on library files."""
         opts = opts or _Options()
         return start_job("upgrade", opts.limit, opts.until)
 
@@ -421,7 +421,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             "library": {"videos": by_status.get("done", 0), "duplicates": by_status.get("duplicate", 0),
                         "failed": by_status.get("failed", 0), "clips": clips,
                         "searchable_clips": searcher.clip_count},
-            "out_of_date": {"audio": {"videos": len(stale.get("audio", []))},
+            "out_of_date": {"translate": {"videos": len(stale.get("translate", []))},
+                            "audio": {"videos": len(stale.get("audio", []))},
                             "caption": {"videos": len(stale.get("caption", []))},
                             "embed": {"videos": len(embed_ids), "clips": clips_no_vec},
                             "videos": len(every)},

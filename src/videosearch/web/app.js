@@ -263,6 +263,7 @@
       if (r.caption) body.appendChild(h("p", { class: "caption" }, r.caption));
       if (r.snippet) body.appendChild(highlightEl("p", "snippet", r.snippet));
     }
+    if (r.translation) body.appendChild(h("p", { class: "translation muted small" }, "English: " + r.translation));
 
     var more = r.more_matches || [];
     if (r.more_total > 0 || more.length) {
@@ -430,6 +431,7 @@
     libEl.appendChild(statsList([
       ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
       ["Clips", lib.clips], ["Searchable clips", lib.searchable_clips],
+      ["Out of date: translations", old.translate.videos + " videos"],
       ["Out of date: audio", old.audio.videos + " videos"],
       ["Out of date: captions", old.caption.videos + " videos"],
       ["Out of date: embeddings", old.embed.videos + " videos, " + old.embed.clips + " clips"],

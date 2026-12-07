@@ -72,7 +72,28 @@ def test_clip_text_format_and_empty_parts():
     assert embed.clip_text(" A cat. ", None, None, None, None) == "Description: A cat."   # stripped
 
 
-def test_default_text_is_the_composed_nosum_experiment_text():
+def test_clip_text_places_the_translation_after_the_speech_line():
+    full = embed.clip_text("Two people talk.", "fast speech in French", "bonjour", "French", "SALE",
+                           " hello ")
+    assert full == ("Description: Two people talk.\nAudio: fast speech in French\n"
+                    "Speech (French): bonjour\nSpeech (English translation): hello\n"
+                    "On-screen text: SALE")
+    for empty in (None, "", "  "):                                  # omitted when empty
+        assert embed.clip_text("A cat.", None, "hi", None, None, empty) == "Description: A cat.\nSpeech: hi"
+    # without speech there is nothing to translate
+    assert embed.clip_text("A cat.", None, None, None, None, "hello") == "Description: A cat."
+    assert embed.TEXT_FORMAT == "composed-wtr:v1"
+
+
+def test_default_text_is_the_composed_wtr_experiment_text():
+    from videosearch import experiment as ex
+
+    args = ("Two people talk.", "fast speech in French", "bonjour", "French", "SALE", "hello")
+    assert ex.variant_text("composed_wtr", "bonjour", "SALE", "French", "fast speech in French", None,
+                           "Two people talk.", None, "hello") == embed.clip_text(*args)
+
+
+def test_default_text_without_a_translation_is_the_composed_nosum_experiment_text():
     from videosearch import experiment as ex
 
     args = ("Two people talk.", "fast speech in French", "bonjour", "French", "SALE")
@@ -88,21 +109,23 @@ def test_settings_hash_follows_settings(monkeypatch):
 
 
 def test_text_format_is_part_of_the_embed_version(monkeypatch):
-    assert embed.settings()["text_format"] == embed.TEXT_FORMAT == "composed-nosum:v1"
+    assert embed.settings()["text_format"] == embed.TEXT_FORMAT == "composed-wtr:v1"
     before = embed.settings_hash()
-    monkeypatch.setattr(embed, "TEXT_FORMAT", "composed-nosum:v2")
+    monkeypatch.setattr(embed, "TEXT_FORMAT", "composed-wtr:v2")
     assert embed.settings_hash() != before
 
 
 def test_stage_order_needs_and_versions():
     stages = default_stages()
     names = [s.name for s in stages]
-    assert names == ["probe", "transcribe", "segment", "ocr", "thumbs", "audio", "caption", "embed"]
+    assert names == ["probe", "transcribe", "segment", "translate", "ocr", "thumbs", "audio", "caption",
+                     "embed"]
     by = {s.name: s for s in stages}
     assert by["caption"].needs == ("segment",)                     # frames only
-    assert by["embed"].needs == ("probe", "transcribe", "segment", "ocr", "audio", "caption")
+    assert by["embed"].needs == ("probe", "transcribe", "segment", "translate", "ocr", "audio", "caption")
+    assert by["translate"].needs == ("transcribe", "segment")
     assert by["audio"].needs == ("probe", "transcribe", "segment")
-    assert [n for n in names if by[n].backfillable] == ["audio", "caption", "embed"]
+    assert [n for n in names if by[n].backfillable] == ["translate", "audio", "caption", "embed"]
     # every stage is required and in pipeline_version
     for s in stages:
         others = [o for o in stages if o is not s]
@@ -331,7 +354,7 @@ def test_backfill_embeddings_and_status(env, tmp_path, fake_embedder, config_fil
 
     assert main(["-c", str(config_file), "status"]) == 0
     out = capsys.readouterr().out
-    assert "out of date (videos): audio 0, caption 0, embed 2; 2 file(s) in all" in out
+    assert "out of date (videos): translate 0, audio 0, caption 0, embed 2; 2 file(s) in all" in out
     assert "clips without a vector: 2" in out
 
     assert main(["-c", str(config_file), "embed", "--limit", "1"]) == 0
@@ -405,3 +428,20 @@ def test_real_model_ranks_matching_text_first(tmp_path, monkeypatch):
     assert np.linalg.norm(vec) == pytest.approx(1.0, abs=1e-3)
     q_red, q_other = model.embed_query("a red screen"), model.embed_query("a dog swimming")
     assert float(vec @ q_red) > float(vec @ q_other)
+
+
+@needs_ffmpeg
+def test_embed_text_has_the_english_translation_line_for_non_english_speech(
+        env, tmp_path, fake_embedder, fake_whisper, fake_translator):
+    cfg, con = env
+    fake_whisper.language = "fr"
+    fake_translator.segments = (("Hello there, friend.", 0.0, 0.8),)
+    video = tmp_path / "v.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x48:r=10:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(video)], check=True)
+    drop(video, cfg.folders.inbox)
+    assert Ingest(cfg, con).run().done == 1
+    lines = fake_embedder.calls[0][2].splitlines()
+    i = next(n for n, l in enumerate(lines) if l.startswith("Speech (French): "))
+    assert lines[i + 1] == "Speech (English translation): Hello there, friend."

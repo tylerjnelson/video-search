@@ -127,3 +127,63 @@ def test_silent_file_has_unknown_language(env, tmp_path, fake_whisper):
     assert v["speech_lang"] == transcribe.UNKNOWN
     t = json.loads((cfg.folders.sidecars / v["sha256"] / "transcript.json").read_text())
     assert t["no_audio"] is True and t["segments"] == []
+
+
+# ------------------------------------------------------------------ translation
+
+def test_translated_clips_split_by_midpoint_and_drop_stock_phrases():
+    segments = [
+        {"start": 0.0, "end": 2.0, "text": "First sentence."},
+        {"start": 3.5, "end": 5.5, "text": "Second one."},      # midpoint 4.5: second clip
+        {"start": 6.0, "end": 7.0, "text": "Thank you."},         # stock phrase: dropped
+        {"start": 8.0, "end": 9.0, "text": "Last words."},
+    ]
+    clips = [(0, 0.0, 4.0), (1, 4.0, 8.0), (2, 8.0, 12.0)]
+    assert transcribe.translated_clips(segments, clips) == {
+        0: "First sentence.", 1: "Second one.", 2: "Last words."}
+    assert transcribe.translated_clips([], clips) == {0: "", 1: "", 2: ""}
+
+
+def test_translate_forces_the_language_and_uses_the_translate_task(fake_translator):
+    out = transcribe.translate(fake_translator, np.zeros(16000, np.float32), "de")
+    assert out == [{"start": 0.0, "end": 0.8, "text": "Hello there."}]
+    assert fake_translator.calls == [{
+        "task": "translate", "language": "de", "beam_size": 5, "vad_filter": False,
+        "condition_on_previous_text": False}]
+
+
+@needs_ffmpeg
+def test_translate_stage_for_non_english_speech(env, tmp_path, fake_whisper, fake_translator):
+    cfg, con = env
+    fake_whisper.language = "de"
+    fake_translator.segments = (("Hello there, my friend.", 0.0, 0.8),)
+    drop(make_video(tmp_path / "talk.mp4"), cfg.folders.inbox)
+
+    assert Ingest(cfg, con).run().done == 1
+
+    assert fake_translator.loads == 1 and len(fake_translator.calls) == 1
+    assert fake_translator.calls[0]["language"] == "de"
+    assert con.execute("SELECT translation FROM clips").fetchone()[0] == "Hello there, my friend."
+    sha = con.execute("SELECT sha256 FROM videos").fetchone()[0]
+    t = json.loads((cfg.folders.sidecars / sha / "translation.json").read_text())
+    assert (t["version"], t["model"], t["language"]) == ("1", "large-v3", "de")
+    assert t["clips"] == {"0": "Hello there, my friend."}
+    assert t["segments"] == [{"start": 0.0, "end": 0.8, "text": "Hello there, my friend."}]
+    # not in the keyword index
+    assert con.execute("SELECT COUNT(*) FROM clips_fts WHERE clips_fts MATCH 'friend'").fetchone()[0] == 0
+
+
+@needs_ffmpeg
+def test_translate_stage_skips_english_and_silent_videos_without_loading_the_model(
+        env, tmp_path, fake_whisper, fake_translator):
+    cfg, con = env
+    drop(make_video(tmp_path / "talk.mp4"), cfg.folders.inbox)               # English speech
+    drop(make_video(tmp_path / "mute.mp4", audio=False), cfg.folders.inbox)  # no speech
+
+    assert Ingest(cfg, con).run().done == 2
+
+    assert fake_translator.loads == 0 and fake_translator.calls == []
+    assert {t for (t,) in con.execute("SELECT translation FROM clips")} == {None}
+    for sha, in con.execute("SELECT sha256 FROM videos").fetchall():
+        t = json.loads((cfg.folders.sidecars / sha / "translation.json").read_text())
+        assert t["segments"] == [] and set(t["clips"].values()) == {""}

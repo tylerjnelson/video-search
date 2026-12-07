@@ -22,6 +22,7 @@ import numpy as np
 log = logging.getLogger(__name__)
 
 MODEL = "large-v3-turbo"
+TRANSLATE_MODEL = "large-v3"   # Whisper's translate task (speech to English text)
 SAMPLE_RATE = 16000
 MIN_LANG_PROB = 0.5
 UNKNOWN = "unknown"
@@ -153,3 +154,23 @@ def clip_text(transcript: dict, start: float, end: float) -> str:
         elif start <= (seg["start"] + seg["end"]) / 2 <= end:
             out.append(" " + seg["text"])
     return "".join(out).strip()
+
+
+def translate(model: Any, audio: np.ndarray, language: str) -> list[dict]:
+    """Whisper's `translate` task: English text for speech in `language` (a Whisper code).
+
+    The language is forced to the one found at transcription. Returns segments
+    `{start, end, text}`; stock-phrase segments (hallucinations on silence or music) are kept
+    here and dropped by `translated_clips`.
+    """
+    segs, _info = model.transcribe(
+        audio, task="translate", language=language, beam_size=5, vad_filter=False,
+        condition_on_previous_text=False)
+    return [{"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
+            for s in segs]
+
+
+def translated_clips(segments: list[dict], clips: list[tuple[int, float, float]]) -> dict[int, str]:
+    """English text per clip index: each non-stock segment goes to the clip holding its midpoint."""
+    kept = {"segments": [s for s in segments if not is_stock_phrase(s["text"])]}
+    return {idx: clip_text(kept, start, end) for idx, start, end in clips}
