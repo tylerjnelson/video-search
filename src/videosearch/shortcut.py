@@ -83,8 +83,9 @@ def write_bat(path: Path, text: str) -> Path:
 
 
 def windows_folder(kind: str) -> Path:
-    """Start Menu 'Programs' or 'Desktop' of the Windows user, as a WSL path."""
-    if kind not in ("Programs", "Desktop"):
+    """A special folder of the Windows user as a WSL path: Programs (Start Menu), Desktop,
+    MyDocuments or Startup (names of `[Environment]::GetFolderPath`)."""
+    if kind not in ("Programs", "Desktop", "MyDocuments", "Startup"):
         raise ShortcutError(f"unknown folder {kind!r}")
     try:
         r = subprocess.run(

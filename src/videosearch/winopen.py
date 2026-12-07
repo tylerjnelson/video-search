@@ -16,12 +16,15 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 POWERSHELL = "powershell.exe"
+WINDOWS_EXE_DIRS = ("/mnt/c/Windows/System32/WindowsPowerShell/v1.0", "/mnt/c/Windows/System32",
+                    "/mnt/c/Windows")
 ENV_PATH, ENV_EXE, ENV_START = "VS_PATH", "VS_EXE", "VS_START"
 TIMEOUT = 30
 
@@ -62,9 +65,23 @@ class Command:
     env: dict[str, str]
 
 
+def find_windows_exe(name: str) -> str:
+    """Full path of a Windows program. Services started by systemd do not have the Windows
+    folders on PATH (interop itself still works), so fall back to the standard locations."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for folder in WINDOWS_EXE_DIRS:
+        path = Path(folder) / name
+        if path.is_file():
+            return str(path)
+    return name
+
+
 def run_command(cmd: Command) -> None:
+    argv = [find_windows_exe(cmd.argv[0]), *cmd.argv[1:]]
     try:
-        r = subprocess.run(cmd.argv, env={**os.environ, **cmd.env}, capture_output=True,
+        r = subprocess.run(argv, env={**os.environ, **cmd.env}, capture_output=True,
                            text=True, timeout=TIMEOUT)
     except FileNotFoundError:
         raise LaunchError(f"{cmd.argv[0]} not found (is Windows interop enabled?)") from None

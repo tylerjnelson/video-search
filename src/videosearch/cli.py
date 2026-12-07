@@ -306,6 +306,24 @@ def cmd_shortcut(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_autostart(args: argparse.Namespace) -> int:
+    from . import autostart
+
+    a = autostart.Autostart()
+    try:
+        if args.action == "status":
+            cfg = load_config(args.config)
+            return 0 if a.status(cfg.search.port) else 1
+        if args.action == "remove":
+            a.remove(args.include_wsl_startup)
+            return 0
+        cfg = load_config(args.config)
+        a.install(cfg.source, cfg.search.port, args.wsl_at_login)
+    except autostart.AutostartError as e:
+        raise ConfigError(str(e)) from None
+    return 0
+
+
 UNTIL_HELP = ("stop at this local time (next occurrence), after the file in progress; "
               "the rest resumes on the next run")
 
@@ -360,6 +378,17 @@ def build_parser() -> argparse.ArgumentParser:
     sho.add_argument("--distro", help="WSL distro name (default: $WSL_DISTRO_NAME)")
     sho.add_argument("--project", metavar="DIR", help="project folder (default: this checkout)")
     sho.set_defaults(func=cmd_shortcut)
+
+    aut = sub.add_parser("autostart", help="start the service at Windows login (systemd + keep-alive)")
+    aut.add_argument("action", choices=["install", "remove", "status"])
+    aut.add_argument("--wsl-at-login", action="store_true",
+                     help="with install: also create the Startup shortcut that starts WSL at "
+                          "Windows login and keeps it running")
+    aut.add_argument("--include-wsl-startup", action="store_true",
+                     help="with remove: also stop the keep-alive and delete the \"Start WSL\" "
+                          "Startup shortcut")
+    aut.add_argument("-c", "--config", default=argparse.SUPPRESS, help="path to config.toml")
+    aut.set_defaults(func=cmd_autostart)
     return p
 
 

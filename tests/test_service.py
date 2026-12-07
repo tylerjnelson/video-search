@@ -622,3 +622,41 @@ def test_idle_unload_disabled_with_zero_minutes(cfg, lib):
         searcher.last_used = time.time() - 10_000
         time.sleep(0.2)
         assert searcher.loaded
+
+
+# ------------------------------------------------------------------ lightweight start-up (autostart)
+
+def test_startup_loads_no_model_and_starts_no_job(cfg, lib, monkeypatch):
+    from videosearch import embed
+
+    def no_model(*a, **k):
+        raise AssertionError("a model was loaded at start-up")
+
+    monkeypatch.setattr(embed, "load_model", no_model)
+    calls = []
+
+    def factory(*a, **k):
+        calls.append(1)
+        raise AssertionError("ingest started at start-up")
+
+    ready = [p.name for p in cfg.folders.inbox.iterdir()]
+    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    app = create_app(cfg, searcher=searcher, ingest_factory=factory, idle_check_seconds=0.02)
+    with TestClient(app, base_url=BASE) as client:
+        time.sleep(0.1)                                   # let the background tasks run
+        assert not searcher.loaded and searcher._embedder is None
+        assert client.get("/api/jobs/current").json().get("running") in (False, None)
+        status = client.get("/api/status").json()
+        assert status["model"]["loaded"] is False and status["job"]["running"] is False
+    assert calls == []
+    assert [p.name for p in cfg.folders.inbox.iterdir()] == ready   # inbox untouched
+
+
+def test_windows_exe_found_without_windows_folders_on_path(tmp_path, monkeypatch):
+    # Under systemd the Windows folders are not on PATH; the launcher falls back to them.
+    from videosearch import winopen
+    (tmp_path / "powershell.exe").write_text("")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(winopen, "WINDOWS_EXE_DIRS", (str(tmp_path / "nope"), str(tmp_path)))
+    assert winopen.find_windows_exe("powershell.exe") == str(tmp_path / "powershell.exe")
+    assert winopen.find_windows_exe("missing.exe") == "missing.exe"

@@ -67,6 +67,20 @@ Start the service and open <http://localhost:8700>. Plain HTML/CSS/JS served by 
 - It uses `curl.exe`, which ships with Windows 10 and 11.
 - To edit by hand instead, copy `scripts/windows/videosearch-start.example.bat` and fill in `<distro>`, `<project>` and `<config>`.
 
+## Autostart
+Starts the web service when Windows starts, with nothing to click. WSL does not boot by itself, and systemd services do not keep a WSL instance alive (the distro stops shortly after the last process started from Windows exits), so there are two parts.
+
+`videosearch autostart install [--config PATH] [--wsl-at-login]`
+- **Service (always):** writes a systemd user unit `~/.config/systemd/user/videosearch.service` (`ExecStart=<project>/.venv/bin/videosearch --config <absolute config> serve`, `Restart=on-failure`), runs `systemctl --user daemon-reload` and `enable --now`, and turns on user lingering (`loginctl enable-linger`, allowed for your own user without root; if it is refused, the command stops and tells you) so the unit starts when WSL boots, without a login session.
+- **WSL at login (only with `--wsl-at-login`):** creates the Startup shortcut "Start WSL.lnk" (target `conhost.exe`, arguments `--headless wsl.exe -d "<distro>" --exec sleep infinity`: no window, no admin rights, no script file) and starts the same command hidden once, so you need not log out. It is generic (not specific to this project), is only created if no Startup shortcut keeping the distro running exists, and an existing one is left untouched. You can do this part by hand instead: press Win+R, run `shell:startup`, choose New > Shortcut, paste `conhost.exe --headless wsl.exe -d <distro> --exec sleep infinity`, and name it "Start WSL".
+
+Only the web service starts: no ingest (that stays manual) and no model is loaded at start-up. The query model loads on the first search and unloads after `idle_unload_minutes` without queries.
+
+- `videosearch autostart status`: reports the two parts separately: unit enabled and active, lingering, service answering on its port; then the Startup shortcut and whether the keep-alive is running.
+- `videosearch autostart remove`: disables and deletes the systemd unit. Lingering and the "Start WSL" shortcut stay (other WSL services may rely on them); it prints the shortcut's path so you can delete it by hand. `--include-wsl-startup` also stops the keep-alive and deletes the "Start WSL.lnk" shortcut it created.
+- Logs: `journalctl --user -u videosearch`.
+- The Start shortcut below still works: it finds the service already up and just opens the page. With autostart, the browser bookmark or the installed web app (Edge/Chrome "Install this site as an app") is enough.
+
 ## Contributing / repo hygiene
 This is a public repo. Secrets and personal or machine-specific details are never committed.
 
