@@ -13,9 +13,10 @@ default_limit  = 500        # files per run (roughly 45-90 min on a 16 GB GPU); 
 host = "127.0.0.1"
 port = 8700
 idle_unload_minutes = 15    # 0 = keep model loaded
-# Relevance cutoff (provisional, to be tuned in Phase 3). A result with no strong keyword
-# match is hidden when its cosine similarity is below min_similarity or more than
-# similarity_margin below the best one for the query. "Show weaker matches" bypasses it.
+# Relevance cutoff (provisional, to be tuned on a large library; see spec/deferred.md).
+# A result with no strong keyword match is hidden when its cosine similarity is below
+# min_similarity or more than similarity_margin below the best one for the query.
+# "Show weaker matches" bypasses it.
 min_similarity    = 0.30
 similarity_margin = 0.12
 keyword_weight    = 0.5     # RRF weight of keyword hits against vector hits (1.0)

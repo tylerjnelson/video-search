@@ -292,7 +292,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
 
 def _print_possible(n: int) -> None:
     if n:
-        print(f"{n} possible duplicate pair(s) flagged (see the Duplicates tab, or "
+        print(f"{n} possible duplicate pair(s) flagged (see the Manage tab, or "
               "`videosearch neardup -v`)")
 
 

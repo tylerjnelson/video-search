@@ -153,7 +153,7 @@ class Embedder:
         from PIL import Image
 
         video = [Image.fromarray(img[:, :, ::-1]) for img in images]
-        total_pixels = 10 * 768 * 32 * 32  # per-clip pixel budget used in Phase 0
+        total_pixels = 10 * 768 * 32 * 32  # per-clip pixel budget (found in the feasibility tests)
         shortened = False
         for budget in (TEXT_MAX_TOKENS, 300, 0):  # retry with less text if over the cap
             body = self.truncate_text(text, budget) if budget else ""

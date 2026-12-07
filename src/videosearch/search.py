@@ -26,7 +26,7 @@ candidate clips). A clip matching one word of a long query gets no keyword credi
 
 Relevance cutoff: a clip without a (gated) keyword hit is dropped when its raw cosine is
 below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
-Both values are provisional (Phase 3 tuning). `all_matches=True` switches the cutoff off.
+Both values are provisional (see spec/deferred.md). `all_matches=True` switches the cutoff off.
 
 Videos that are not `done`, and duplicate records (they point at an original that is
 shown instead, flagged as having duplicates), never appear.
@@ -59,8 +59,8 @@ SNIPPET_TOKENS = 24
 HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
 CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
 DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5}   # meaning first, words as a boost
-MIN_SIMILARITY = 0.30     # provisional (Phase 3): absolute cosine floor
-SIMILARITY_MARGIN = 0.12  # provisional (Phase 3): max distance below the best cosine
+MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
+SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
 COVERAGE_FRACTION = 0.5   # longer queries: share of terms a keyword hit must cover
 

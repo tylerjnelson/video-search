@@ -1,6 +1,6 @@
 """Clip segmentation: split a video into the clips that get indexed.
 
-Rules (see spec/build-plan.md, "Clip segmentation rules"):
+Rules (see spec/architecture.md, "Clip segmentation rules"):
 - A file up to `WHOLE_FILE_MAX` seconds is one clip; no shot detection.
 - Longer files start from detected shots. Shots shorter than `MIN_CLIP` are
   merged into a neighbour. Pieces longer than `MAX_CLIP` are split at the

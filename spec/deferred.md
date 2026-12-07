@@ -1,0 +1,91 @@
+# Deferred and open work
+
+Everything from the original build plan (archived in [`archive/build-plan.md`](archive/build-plan.md)) that was not built, not run or not finished, plus the known limits that are worth tracking. The current design is in [`architecture.md`](architecture.md).
+
+## 1. Tuning on a real, large library
+
+All of these values were chosen on a small test library (a few dozen clips). They are config keys so they can be changed without code edits, but none has been checked on a large library.
+
+| Setting | Value | What to check |
+|---|---|---|
+| `[search] min_similarity` | 0.30 | Cosine floor for results without a strong keyword hit. Good matches scored about 0.4 to 0.5 on the small set. Needs a library big enough that wrong videos actually compete. |
+| `[search] similarity_margin` | 0.12 | Maximum distance below the best cosine of the query. Same check. |
+| `[search] keyword_weight` | 0.5 | RRF weight of the keyword retriever. Weight 1.0 gave identical results on the small set, so it was never separated from 0.5. |
+| `[duplicates] near_threshold` | 0.90 | Measured on a scratch library of a few dozen videos plus generated copies. Synthetic test patterns scored as low as 0.72 against their own copies, so heavily edited, uniform content may be missed; natural footage was cleanly separated (0.955 and up against 0.46 and below). Re-check on real data. |
+| `[duplicates] near_min_duration_ratio` | 0.5 | Only a guard against short-against-long pairs; not tuned. |
+| `[groups] assign_threshold` | 0.55 | Cosine of a video to a group centroid needed to join it. |
+| `[groups] move_margin` | 0.08 | How much better another group must be to take a video. |
+| `[groups] cluster_threshold` | 0.60 | Average-linkage similarity needed to form a new group (keep it at or above `assign_threshold`). |
+| `[groups] min_group_size` | 3 | Smallest new group. |
+| `[groups] max_group_size` | 150 | A bigger group is split in two. |
+
+The grouping numbers came from 190 pairs of video vectors on a small mixed library (unrelated pairs 0.18 to 0.53, same-kind pairs 0.56 to 0.82). No larger corpus with vectors was available. Also untested at scale: the leader-clustering reduction used when the first regroup runs on a large flat library (the unsorted pool is capped for the pairwise matrix), group naming quality, and how often automatic moves look wrong to the library owner.
+
+Other numbers that are estimates until a real batch runs:
+- Ingest throughput. Per-stage timings were measured on a handful of clips; the plan's estimate of roughly 500 clips an hour is to be confirmed on the first large batch, including GPU throttling on sustained runs.
+- Memory and query latency with the whole clip matrix in RAM at 100k clips and beyond (about 4 KB per clip in float16; brute-force cosine measured at about 0.4 s per 100k clips).
+
+## 2. Evaluation work not done
+
+The current eval set is 23 descriptive queries over a library of about 20 videos (29 clips). One query is worth about 4 points of Recall@1, so every result so far is a signal, not a decision.
+
+- **Bigger, more varied eval set.** The original target is at least 30 queries split across visual, spoken, on-screen text, exact string and non-English content, with known correct answers. Only the descriptive type exists. The harness (`videosearch eval`) already supports the other types; what is missing is the queries and a library large enough for them to mean something.
+- **Per-type recall targets.** The exit criterion "per-type recall is acceptable" has no target yet; it was to be set after a baseline on the larger set. The chosen configuration is stored in `meta` (embedding model, revision, settings, instructions), but no accepted-quality figure is recorded.
+- **Experiments never run:**
+  - fused (frames plus text) against frames-only embedding;
+  - RRF and keyword weights at scale, and the keyword gate thresholds (all terms for 1 or 2 terms, at least half for 3 or more);
+  - reranker on or off (the search has a rerank hook but no reranker is wired in; the plan's candidate was a 2B multimodal reranker, with text-only mode measured at about 33 ms per candidate and frames plus text at about 0.6 s per candidate, too slow for interactive use);
+  - frame caps and frame size (the cap of 32 frames at 768 px was set by the model's input limit, not by retrieval quality);
+  - a second visual-only vector from another embedder (Clipstral) as an extra retriever.
+- **Revisit with spoken and non-English queries.** Whisper translation of non-English speech was adopted although the gain was within one query of noise; the speech-summary variants were dropped on the small set. Both decisions should be rechecked once the eval set has spoken and non-English queries.
+- **Embedding the file name.** The file name is searched through the keyword index but not embedded. Whether adding it to the embedding text helps was never tested.
+- **Relevance cutoff on real data.** The cutoff could not be tuned on the small library (about 2.5 wrong videos still shown per query). See section 1.
+
+## 3. Phase 4: sound-event vector (optional)
+
+Not started. The idea is a per-clip audio-event embedding (for example Ovis-Omni-Embedding, about 7 GB of weights plus activations) with its own vector table, a third retriever in the RRF fusion, and a text-to-audio query path.
+
+- Needs **sound queries** (sound effects, music, a specific song) in the eval set first; there are none.
+- Keep it **only if it improves results** on that query type without hurting the others.
+- Open question from the plan: whether the model's joint video plus audio input is documented well enough to use. Text audio notes (language, speech rate, loudness, AudioSet tags) already cover part of this need and are part of the embedding text.
+
+## 4. Not verified end to end
+
+Most of the Windows side was exercised in a live test (ingest from the page, same-name re-encode, near-duplicate flags and their dismissal, exact-duplicate groups, rescan of a rename, a move and a deletion, systemd autostart after the distro started, the open, open-at, Explorer and copy-path actions, previews and the app install). What was not reported as checked:
+
+- Starting the service by double-clicking the generated `.bat` (its pieces were checked from WSL one by one; the whole file was never run, since it opens windows).
+- `autostart install --wsl-at-login` on a real Windows login: the Startup shortcut that keeps the distro running, and that the service is then up without anything being clicked.
+- `autostart remove --include-wsl-startup` against a real Startup folder.
+- Non-Latin on-screen text on real footage. The per-script OCR re-run was verified on generated videos; the real samples had Latin text only.
+- Playback of codecs the browser cannot decode (some mkv, avi, HEVC) is handled by a "Preview not available, use Open" message; an optional low-resolution preview transcode was never built.
+
+## 5. Known limitations
+
+- **Rescan, same-size swap.** Two files of exactly the same size and modified time that swap names are not noticed, because the quick check (size and mtime at the recorded path) passes without reading them.
+- **Near-duplicates, partial copies.** A video that is a small part of a longer one is not flagged (the longer video's side of the score is low, and the duration guard also applies). The score is symmetric by construction.
+- **Keyword coverage window.** Term coverage for the keyword gate is computed only over the top 100 BM25 hits per index.
+- **Short terms.** The trigram index needs at least 3 characters, so one or two CJK characters match only through the vector retriever.
+- **Translation not searchable by words.** The English translation of non-English speech is embedded and shown, but is not in the keyword index.
+- **Time limit overrun.** A single long file can run past `--until` by the length of its current stage; stops are checked between files.
+- **Per-segment language detection.** Speech language is stored once per video. The database has a `speech_langs` column for further languages in a mixed-language file, but nothing fills it.
+- **Language detection on short or musical audio** is unreliable. Low-confidence results are stored as "unknown" and the transcript is discarded.
+- **OCR on stylised captions** (heavy fonts, outlines, emoji) can be poor; the embedding model also reads text from frames, which softens this.
+- **Captioner reliability.** The small captioning model can mix up roles or invent action details; the caption is only one of several signals in the embedding text.
+- **Library folder edits during a run.** Ingest touches only the inbox. A library change made while a job runs is picked up by the next rescan.
+- **No live folder watching.** Windows changes under `/mnt/c` are not seen by inotify, so the inbox is scanned only when a run starts.
+- **Shot detection quality.** PySceneDetect's adaptive detector is used as is; a stronger detector (TransNetV2) was kept as a fallback in case cuts turn out poor on real content.
+- **Speech models.** Word-level speaker labels (a WhisperX style pipeline) were left out.
+
+## 6. Scale, if the library grows very large
+
+- Brute-force cosine over an in-RAM matrix is fine at tens of thousands of clips. Beyond roughly a million clips, or if queries get slow, switch to an approximate index (for example FAISS HNSW) behind the same `Searcher` interface.
+- The larger 8B embedding model does not fit in bf16 within a 16 GB VRAM budget; only revisit with 8-bit quantisation.
+- Model churn: new embedders appear often. Sidecars and per-stage versions make swapping cheap (`videosearch upgrade` redoes only the stages that changed), but a swap has not been exercised.
+
+## 7. Removed, not planned
+
+- **Playlist export** (a `.m3u8` download, "Open as playlist" from results and `search --m3u`) was built and then removed: the page is used to find and open single videos, so a play-all queue added buttons and an API without a use. It can be recovered from the version history.
+- **Native Windows or tray application.** The browser page covers all controls. Revisit only if the browser flow feels lacking.
+- **Deferred captions** (`ingest --skip-captions`). Captions are now a required stage because they are part of the embedding text.
+- **Speech summaries and small-model translations** as embedding input (written by the captioning model): dropped because it invents and mistranslates. Whisper's own translate task is used instead.
+- **A service worker** for the installed web app: not needed for the install prompt in current browsers, and a caching worker would stop page updates showing at once.

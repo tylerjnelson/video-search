@@ -2,8 +2,8 @@
 
 Everything goes through `powershell.exe ... Start-Process`, and the file path (and the player
 and start time) reach the script in environment variables listed in `WSLENV`, never inside
-the script text. Reasons (measured in Phase 0): calling `explorer.exe /select,<path>`
-directly fails because WSL interop quotes the whole argument, calling `vlc.exe` directly
+the script text. Reasons (found in the feasibility tests, see spec/archive/build-plan.md):
+calling `explorer.exe /select,<path>` directly fails because WSL interop quotes the whole argument, calling `vlc.exe` directly
 opens an extra console window, and the environment route keeps emoji, accents and quotes
 in names intact. The scripts below are constants, so nothing a client sends can become code.
 
@@ -32,7 +32,7 @@ TIMEOUT = 30
 # PowerShell: a backtick-quote is a literal double quote, so the path stays one argument
 # even with spaces.
 # Default app: explorer.exe given a file path opens it with the app registered for its type
-# (the form confirmed to work in Phase 0).
+# (the form confirmed to work in the feasibility tests).
 SCRIPT_OPEN = 'Start-Process explorer.exe -ArgumentList ("`"" + $env:VS_PATH + "`"")'
 SCRIPT_OPEN_WITH = ('Start-Process -FilePath $env:VS_EXE '
                     '-ArgumentList @(("`"" + $env:VS_PATH + "`""))')

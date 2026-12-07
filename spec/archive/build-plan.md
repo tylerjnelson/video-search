@@ -1,6 +1,6 @@
 # Local Video Semantic Search — Build Plan
 
-_Status: Phases 0 and 1 done; Phase 2 in progress (embedding, index, search, the service, the web page and the Start shortcut done; model idle-unload done in the service); Phase 3 under way: the composed embedding text (visual caption, audio notes, speech, on-screen text) and meaning-first search (keyword retriever only for quoted phrases) are adopted into the default pipeline, and the upgrade command brings existing libraries up to date._
+_Status: archived. This is the original build plan with its progress log, kept for history and for the measurements it records. It is superseded by [`spec/architecture.md`](../architecture.md) (the current design) and [`spec/deferred.md`](../deferred.md) (work not done). Parts of it describe earlier states of the design._
 
 ## 1. Goal
 
