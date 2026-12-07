@@ -24,6 +24,16 @@ keyword_weight    = 0.5     # RRF weight of keyword hits against vector hits (1.
 #   "always" = every query, with the term-coverage gate; "never" = vector only
 keyword_mode      = "quoted"
 
+[duplicates]
+# Possible duplicates: re-encoded, resized or lightly edited copies have different file hashes but
+# nearly identical clip vectors. Two videos are flagged when their video-level similarity (the
+# average of each clip's best cosine to the other video, the weaker direction) is at least
+# near_threshold, and their durations are within near_min_duration_ratio (shorter / longer).
+# Measured: copies of natural footage scored 0.95 and up, unrelated videos stayed below 0.81
+# (even synthetic test patterns). Lower it to catch heavier edits, at the cost of more false flags.
+near_threshold          = 0.90
+near_min_duration_ratio = 0.5
+
 [players]
 # "default" opens files with the Windows default app for their type;
 # or give the full path to a player executable.

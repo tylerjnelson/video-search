@@ -32,7 +32,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, caption, db, embed, frames, ocr, segment, transcribe
+from . import audio, caption, db, embed, frames, neardup, ocr, segment, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -478,6 +478,7 @@ class IngestResult:
     changed: int = 0          # changed while being hashed
     left_for_next_run: int = 0
     unfinished: int = 0       # stopped part-way; stays in the inbox and resumes
+    possible_duplicates: int = 0  # near-duplicate pairs newly flagged after the run
     stopped: str | None = None  # why the run stopped early ("time limit", "interrupted")
     failures: list[str] = field(default_factory=list)
 
@@ -492,6 +493,7 @@ class BackfillResult:
     failed: int = 0
     missing: int = 0          # library file not found (moved or deleted)
     left_for_next_run: int = 0
+    possible_duplicates: int = 0  # near-duplicate pairs newly flagged (embed back-fill only)
     stopped: str | None = None
     failures: list[str] = field(default_factory=list)
 
@@ -506,6 +508,7 @@ class UpgradeResult:
     failed: int = 0           # videos where a stage failed
     missing: int = 0
     left_for_next_run: int = 0
+    possible_duplicates: int = 0  # near-duplicate pairs newly flagged after the upgrade
     stopped: str | None = None
     stages: dict[str, int] = field(default_factory=dict)   # stage -> videos it ran for
     failures: list[str] = field(default_factory=list)
@@ -836,6 +839,8 @@ class Ingest:
                     result.failed += 1
                     result.failures.append(video.path.name)
 
+            if result.done:
+                result.possible_duplicates = self._near_duplicates()
             status, error = ("stopped" if result.stopped else "done"), None
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
@@ -907,6 +912,14 @@ class Ingest:
                 stage.unload()
         return ran
 
+    def _near_duplicates(self) -> int:
+        """Compare the videos embedded since the last check with the library; returns the number
+        of pairs newly flagged. Never raises: a failure here must not fail the run."""
+        r = neardup.update_quietly(self.cfg, self.con)
+        if r is not None and r.flagged_new:
+            log.info("%d possible duplicate pair(s) found", r.flagged_new)
+        return r.flagged_new if r is not None else 0
+
     def _finish_job(self, job_id: int, result, status: str, error: str | None) -> None:
         if self.con.in_transaction:
             self.con.execute("ROLLBACK")
@@ -935,6 +948,8 @@ class Ingest:
                 result.left_for_next_run = max(0, len(todo) - limit)
                 todo = todo[:limit]
             result.done = self._run_backfill(stage, todo, result, set())
+            if stage_name == "embed" and result.done:
+                result.possible_duplicates = self._near_duplicates()
             status = "stopped" if result.stopped else "done"
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
@@ -969,6 +984,8 @@ class Ingest:
                 if not todo:
                     continue
                 result.stages[stage.name] = self._run_backfill(stage, todo, result, failed_ids)
+            if result.stages.get("embed"):
+                result.possible_duplicates = self._near_duplicates()
             still = set()   # files where something is still out of date
             for stage in self.stages:
                 if stage.name in stale:

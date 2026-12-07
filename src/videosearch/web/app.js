@@ -250,6 +250,13 @@
       meta.appendChild(h("span", { class: "badge badge-dup", title: "Exact copies: " + names },
         "Duplicate ×" + (r.duplicates || []).length));
     }
+    var near = r.possible_duplicates || [];
+    if (near.length) {
+      meta.appendChild(h("span", { class: "badge badge-near",
+        title: "Looks like a re-encoded or edited copy of: " + near.map(function (d) {
+          return (d.file_name || d.path) + " (similarity " + Number(d.score).toFixed(2) + ")";
+        }).join(", ") }, "Possible duplicate" + (near.length > 1 ? " ×" + near.length : "")));
+    }
     var sim = r.similarity == null ? "match –" : "match " + Number(r.similarity).toFixed(2);
     meta.appendChild(h("span", { class: "score", title: "Cosine similarity of the query and this clip (rank score " +
       Number(r.score).toFixed(4) + ")" }, sim));
@@ -389,7 +396,63 @@
 
   // ------------------------------------------------------------------ duplicates
 
+  function fmtSize(n) {
+    if (n == null) return "";
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+
+  function videoInfo(v) {
+    var bits = [];
+    if (v.duration != null) bits.push(U.fmtTime(v.duration));
+    if (v.width && v.height) bits.push(v.width + "×" + v.height);
+    if (v.size != null) bits.push(fmtSize(v.size));
+    return bits.join(" · ");
+  }
+
+  function renderNearPair(p, box, refresh) {
+    var msg = h("p", { class: "msg", role: "status" });
+    var card = h("div", { class: "dupgroup nearpair" },
+      h("h3", null, "Similarity " + Number(p.score).toFixed(3)));
+    var row = h("div", { class: "nearrow" });
+    p.videos.forEach(function (v) {
+      row.appendChild(h("div", { class: "dupitem nearitem" },
+        v.thumbnail ? h("img", { class: "neardup-thumb", src: v.thumbnail, alt: "", loading: "lazy" }) : null,
+        h("div", null, h("strong", null, v.file_name)),
+        h("div", { class: "muted small" }, videoInfo(v)),
+        h("div", { class: "pathline" }, v.path),
+        makeActions({ videoId: v.video_id })));
+    });
+    card.appendChild(row);
+    card.appendChild(h("div", { class: "actions" },
+      h("button", { type: "button", onclick: function () {
+        setMsg(msg, "Saving…");
+        post("/api/neardup/" + p.id + "/dismiss").then(function () { refresh(); },
+          function (e) { setMsg(msg, "Could not dismiss: " + e.message, "err"); });
+      } }, "Not a duplicate")));
+    card.appendChild(msg);
+    box.appendChild(card);
+  }
+
+  function loadNearDuplicates() {
+    var box = $("near-list");
+    return api("/api/neardup").then(function (d) {
+      clear(box);
+      if (!d.pairs.length) {
+        box.appendChild(h("p", { class: "empty" }, "No possible duplicates" +
+          (d.dismissed ? " (" + d.dismissed + " dismissed)." : ".")));
+        return;
+      }
+      d.pairs.forEach(function (p) { renderNearPair(p, box, loadNearDuplicates); });
+    }, function (e) {
+      clear(box);
+      box.appendChild(h("p", { class: "msg err" }, "Could not load possible duplicates: " + e.message));
+    });
+  }
+
   function loadDuplicates() {
+    loadNearDuplicates();
     var box = $("dup-list");
     api("/api/duplicates").then(function (d) {
       clear(box);
@@ -432,7 +495,7 @@
       ["Ready to ingest", ib.ready], ["Still copying", ib.waiting], ["In _failed", ib.failed]]));
     libEl.appendChild(statsList([
       ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
-      ["Missing files", lib.missing],
+      ["Missing files", lib.missing], ["Possible duplicates", lib.possible_duplicates],
       ["Clips", lib.clips], ["Searchable clips", lib.searchable_clips],
       ["Out of date: translations", old.translate.videos + " videos"],
       ["Out of date: audio", old.audio.videos + " videos"],
@@ -450,7 +513,7 @@
 
   function updateControls() {
     var busy = state.running || state.external;
-    ["btn-ingest", "btn-upgrade", "btn-rescan", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
+    ["btn-ingest", "btn-upgrade", "btn-rescan", "btn-neardup", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
       .forEach(function (id) { $(id).disabled = busy; });
     $("job-badge").hidden = !busy;
     $("job-badge").textContent = state.running ? "running" : "busy";
@@ -659,6 +722,7 @@
     });
     $("btn-upgrade").addEventListener("click", function () { startJob("/api/upgrade", jobOptions()); });
     $("btn-rescan").addEventListener("click", function () { startJob("/api/rescan", {}); });
+    $("btn-neardup").addEventListener("click", function () { startJob("/api/neardup", {}); });
     ["btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"].forEach(function (id) {
       $(id).addEventListener("click", function () {
         var o = jobOptions();

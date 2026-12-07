@@ -39,6 +39,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     missing = con.execute("SELECT COUNT(*) FROM videos WHERE missing=1").fetchone()[0]
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
     from .ingest import out_of_date
+    from .neardup import counts as neardup_counts
+
+    possible, _ = neardup_counts(con)
 
     stale = out_of_date(con)
     clips_no_vector = con.execute(
@@ -53,6 +56,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if counts:
         print(" (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + ")", end="")
     print(f"\nclips: {clips}")
+    if possible:
+        print(f"possible duplicates: {possible} pair(s) (`videosearch neardup -v` lists them)")
     if missing:
         print(f"missing from the library: {missing} video(s) (file not found; run "
               "`videosearch rescan` after moving or restoring them)")
@@ -160,6 +165,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         f"failed {r.failed}; still copying {r.waiting}, changed while hashing {r.changed}, "
         f"part-way (resume next run) {r.unfinished}, left for next run {r.left_for_next_run}"
     )
+    _print_possible(r.possible_duplicates)
     for name in r.failures:
         print(f"  failed: {name} (see _failed/{name}.log)")
     _print_stopped(r.stopped)
@@ -276,10 +282,47 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     ran = ", ".join(f"{name} {n}" for name, n in r.stages.items()) or "nothing to do"
     print(f"upgraded {r.done} file(s) ({ran}), failed {r.failed}, missing from library "
           f"{r.missing}, left for next run {r.left_for_next_run}")
+    _print_possible(r.possible_duplicates)
     for name in r.failures:
         print(f"  failed: {name} (see logs/ingest.log)")
     _print_stopped(r.stopped)
     return 1 if r.failed else 0
+
+
+def _print_possible(n: int) -> None:
+    if n:
+        print(f"{n} possible duplicate pair(s) flagged (see the Duplicates tab, or "
+              "`videosearch neardup -v`)")
+
+
+def cmd_neardup(args: argparse.Namespace) -> int:
+    from . import neardup
+    from .neardup import run
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, False)
+    lock = job_lock(cfg.folders.data, "neardup")
+    con = db.connect(cfg.folders.db_path)
+    try:
+        r = run(cfg, con, all_videos=args.all)
+        listed = []
+        names = {}
+        if args.verbose:
+            names = {row["id"]: row["path"] for row in con.execute("SELECT id, path FROM videos")}
+            listed = con.execute(
+                f"SELECT n.id, n.score, n.video_a, n.video_b {neardup.VISIBLE_PAIRS} "
+                "ORDER BY n.score DESC").fetchall()
+    finally:
+        con.close()
+        lock.release()
+    print(f"compared {r.checked} of {r.videos} video(s) with the library ({r.candidates} candidate "
+          f"pair(s) scored): {r.flagged_new} newly flagged, {r.flagged} possible duplicate "
+          f"pair(s) in all, {r.dismissed} dismissed; {r.seconds:.1f} s")
+    if args.verbose:
+        for row in listed:
+            print(f"  {row['score']:.3f}  {names[row['video_a']]}  |  {names[row['video_b']]}")
+    return 0
 
 
 def cmd_rescan(args: argparse.Namespace) -> int:
@@ -564,6 +607,14 @@ def build_parser() -> argparse.ArgumentParser:
     upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     upg.add_argument("-v", "--verbose", action="store_true", help="debug output")
     upg.set_defaults(func=cmd_upgrade)
+
+    nd = sub.add_parser("neardup", help="flag possible duplicates (re-encoded or resized copies "
+                                        "with different hashes) by clip-vector similarity; only "
+                                        "the database changes")
+    nd.add_argument("--all", action="store_true", help="compare every video again, not just the "
+                                                      "ones not checked yet")
+    nd.add_argument("-v", "--verbose", action="store_true", help="list the flagged pairs")
+    nd.set_defaults(func=cmd_neardup)
 
     rsc = sub.add_parser("rescan", help="re-match moved or renamed library files by hash and "
                                         "mark lost ones as missing (only the database changes)")

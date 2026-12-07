@@ -146,6 +146,24 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE videos ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
     """,
+    # 4 -> 5: near-duplicate pairs (video_a < video_b) and which videos were compared already
+    """
+    CREATE TABLE near_duplicates (
+        id       INTEGER PRIMARY KEY,
+        video_a  INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+        video_b  INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+        score    REAL    NOT NULL,
+        status   TEXT    NOT NULL DEFAULT 'flagged' CHECK (status IN ('flagged', 'dismissed')),
+        found_at TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        CHECK (video_a < video_b),
+        UNIQUE (video_a, video_b)
+    );
+    CREATE INDEX near_duplicates_b ON near_duplicates(video_b);
+    CREATE TABLE near_dup_checked (
+        video_id INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+        embed_at TEXT    NOT NULL           -- the embed run this video was compared for
+    );
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

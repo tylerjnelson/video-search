@@ -38,6 +38,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
+from . import neardup
 from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError
@@ -110,15 +111,16 @@ class JobManager:
 
     # ---- control
 
-    def start(self, kind: str, *, limit: int | None, until: float | None = None) -> dict:
-        """Start `kind` ("ingest", "upgrade", "rescan", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
+    def start(self, kind: str, *, limit: int | None, until: float | None = None,
+              full: bool = False) -> dict:
+        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
             file_lock = JobLock(self.cfg.folders.data)
             file_lock.acquire(kind)                       # JobBusy if the CLI holds it
             try:
-                if kind != "rescan":
+                if kind not in ("rescan", "neardup"):
                     self.searcher.set_device("cpu")       # free the GPU for the job's models
                 stop = StopSignal(deadline=until)
                 job = {"kind": kind, "stage": None, "files_done": 0, "files_total": 0,
@@ -126,7 +128,7 @@ class JobManager:
                        "status": "running", "stopping": False, "limit": limit,
                        "until": _iso(until) if until else None,
                        "counts": None, "failures": [], "error": None, "finished": None,
-                       "report": None}
+                       "report": None, "full": full}
                 self._job, self._stop, self._file_lock = job, stop, file_lock
                 self._thread = threading.Thread(target=self._run, args=(job, stop), daemon=False,
                                                 name=f"job-{kind}")
@@ -164,6 +166,9 @@ class JobManager:
 
             if job["kind"] == "rescan":      # database only; no models, no stages
                 result = rescan(cfg, con, progress=progress)
+                job["report"] = result.report()
+            elif job["kind"] == "neardup":   # database only, CPU only
+                result = neardup.run(cfg, con, all_videos=job["full"], progress=progress)
                 job["report"] = result.report()
             else:
                 ing = self.factory(cfg, con, stop, progress)
@@ -223,6 +228,11 @@ class _Options(BaseModel):
         except Exception as e:
             raise ValueError(str(e)) from None
         return v
+
+
+class NearDupOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    all: bool = False
 
 
 class BackfillOptions(_Options):
@@ -314,7 +324,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             d = r.to_dict()
             d["thumbnail"] = f"/api/thumb/{r.clip_id}" if r.thumbnail else None
             d["video_url"] = f"/api/video/{r.video_id}"
-            for dup in d["duplicates"]:
+            for dup in d["duplicates"] + d["possible_duplicates"]:
                 dup["file_name"] = Path(dup["path"]).name
             out.append(d)
         timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
@@ -354,12 +364,46 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                                     "missing": bool(r["copy_missing"])})
         return {"groups": list(groups.values())}
 
+    @app.get("/api/neardup")
+    def api_neardup():
+        """Flagged near-duplicate pairs (both videos present and searchable), best score first."""
+        pairs = []
+        with connect() as con:
+            for r in con.execute(
+                    "SELECT n.id, n.score, n.found_at, n.video_a, n.video_b "
+                    f"{neardup.VISIBLE_PAIRS} ORDER BY n.score DESC, n.id"):
+                pairs.append({"id": r["id"], "score": r["score"], "found_at": r["found_at"],
+                              "videos": [video_card(con, r["video_a"]), video_card(con, r["video_b"])]})
+            dismissed = con.execute(
+                "SELECT COUNT(*) FROM near_duplicates WHERE status='dismissed'").fetchone()[0]
+        return {"pairs": pairs, "dismissed": dismissed,
+                "threshold": cfg.duplicates.near_threshold}
+
+    def video_card(con, video_id: int) -> dict:
+        v = con.execute("SELECT id, path, duration, width, height, size FROM videos WHERE id=?",
+                        (video_id,)).fetchone()
+        clip = con.execute("SELECT id, thumb_path FROM clips WHERE video_id=? ORDER BY idx LIMIT 1",
+                           (video_id,)).fetchone()
+        return {"video_id": v["id"], "file_name": Path(v["path"]).name, "path": v["path"],
+                "duration": v["duration"], "width": v["width"], "height": v["height"],
+                "size": v["size"],
+                "thumbnail": f"/api/thumb/{clip['id']}" if clip and clip["thumb_path"] else None}
+
+    @app.post("/api/neardup/{pair_id}/dismiss")
+    def api_neardup_dismiss(pair_id: int):
+        """Mark a pair "not a duplicate": it stays dismissed on every later run."""
+        with connect() as con:
+            cur = con.execute("UPDATE near_duplicates SET status='dismissed' WHERE id=?", (pair_id,))
+            if not cur.rowcount:
+                raise HTTPException(404, "unknown pair")
+        return {"ok": True, "id": pair_id}
+
     # ---- jobs
 
-    def start_job(kind: str, limit: int | None, until: str | None):
+    def start_job(kind: str, limit: int | None, until: str | None, full: bool = False):
         until_ts = parse_until(until) if until else None
         try:
-            job = jobs.start(kind, limit=limit or None, until=until_ts)
+            job = jobs.start(kind, limit=limit or None, until=until_ts, full=full)
         except JobBusy as e:
             raise HTTPException(409, str(e)) from None
         return {"started": True, "job": job}
@@ -380,6 +424,11 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     def api_rescan():
         """Re-match moved or renamed library files by hash and mark lost ones missing (database only)."""
         return start_job("rescan", None, None)
+
+    @app.post("/api/neardup")
+    def api_neardup_job(opts: NearDupOptions | None = None):
+        """Flag possible duplicates (clip-vector similarity); `all` compares every video again."""
+        return start_job("neardup", None, None, full=bool(opts and opts.all))
 
     @app.post("/api/backfill")
     def api_backfill(opts: BackfillOptions):
@@ -423,6 +472,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             by_status = {r["status"]: r["n"] for r in con.execute(
                 "SELECT status, COUNT(*) AS n FROM videos WHERE missing=0 GROUP BY status")}
             missing = con.execute("SELECT COUNT(*) FROM videos WHERE missing=1").fetchone()[0]
+            possible = neardup.counts(con)[0]
             clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
             stale = out_of_date(con)
             embed_ids = stale.get("embed", [])
@@ -438,7 +488,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         return {
             "inbox": inbox_state(),
             "library": {"videos": by_status.get("done", 0), "duplicates": by_status.get("duplicate", 0),
-                        "failed": by_status.get("failed", 0), "missing": missing, "clips": clips,
+                        "failed": by_status.get("failed", 0), "missing": missing,
+                        "possible_duplicates": possible, "clips": clips,
                         "searchable_clips": searcher.clip_count},
             "out_of_date": {"translate": {"videos": len(stale.get("translate", []))},
                             "audio": {"videos": len(stale.get("audio", []))},

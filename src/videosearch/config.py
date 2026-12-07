@@ -62,6 +62,12 @@ class Search:
 
 
 @dataclass(frozen=True)
+class Duplicates:
+    near_threshold: float = 0.90            # video-level similarity from which two videos are flagged
+    near_min_duration_ratio: float = 0.5    # shorter / longer duration; below it never flagged
+
+
+@dataclass(frozen=True)
 class Players:
     media_player: str = "default"
     vlc: str | None = None
@@ -73,6 +79,7 @@ class Config:
     ingest: Ingest = field(default_factory=Ingest)
     search: Search = field(default_factory=Search)
     players: Players = field(default_factory=Players)
+    duplicates: Duplicates = field(default_factory=Duplicates)
     source: Path | None = None
 
 
@@ -137,11 +144,18 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
     if search.keyword_mode not in KEYWORD_MODES:
         raise ConfigError(f"[search] keyword_mode must be one of {', '.join(KEYWORD_MODES)}; "
                           f"got {search.keyword_mode!r}")
+    dups = Duplicates(**_known(Duplicates, _section(raw, "duplicates"), "duplicates"))
+    if not 0.0 < dups.near_threshold <= 1.0:
+        raise ConfigError(f"[duplicates] near_threshold must be in (0, 1]; got {dups.near_threshold!r}")
+    if not 0.0 <= dups.near_min_duration_ratio <= 1.0:
+        raise ConfigError("[duplicates] near_min_duration_ratio must be between 0 and 1; "
+                          f"got {dups.near_min_duration_ratio!r}")
     return Config(
         folders=folders,
         ingest=Ingest(**_known(Ingest, _section(raw, "ingest"), "ingest")),
         search=search,
         players=Players(**_known(Players, _section(raw, "players"), "players")),
+        duplicates=dups,
         source=path,
     )
 

@@ -46,7 +46,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import db, embed
+from . import db, embed, neardup
 from .config import KEYWORD_MODES
 
 log = logging.getLogger(__name__)
@@ -143,6 +143,7 @@ class VideoResult:
     ranks: dict[str, int | None]    # per-retriever rank of the best clip
     similarity: float | None = None  # raw cosine of the query and the best clip (None: no vector)
     translation: str | None = None   # English text of the best clip's non-English speech
+    possible_duplicates: list[dict] = field(default_factory=list)  # [{video_id, path, score, pair_id}]
     more_matches: list[ClipHit] = field(default_factory=list)
     more_total: int = 0
 
@@ -489,6 +490,7 @@ class Searcher:
                 by_video.setdefault(info[row.clip_id]["video_id"], []).append(row)
         top = list(by_video.items())[:limit]    # dicts keep first-seen (best clip) order
         dups = self._duplicates(con, [vid for vid, _ in top])
+        near = self._possible_duplicates(con, [vid for vid, _ in top])
 
         results = []
         for vid, rows in top:
@@ -514,7 +516,7 @@ class Searcher:
                 speech_lang=c["speech_lang"], text_lang=c["text_lang"],
                 has_duplicates=bool(dups.get(vid)), duplicates=dups.get(vid, []),
                 score=best.score, ranks=best.ranks, similarity=best.similarity,
-                translation=c["translation"],
+                translation=c["translation"], possible_duplicates=near.get(vid, []),
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
                                       r.score, r.ranks, r.similarity) for r in rest[:MORE_MATCHES]],
                 more_total=len(rest)))
@@ -543,6 +545,24 @@ class Searcher:
         for r in con.execute(f"SELECT id, duplicate_of, path FROM videos WHERE duplicate_of IN ({q}) "
                              "AND missing=0 ORDER BY id", video_ids):
             out.setdefault(r["duplicate_of"], []).append({"video_id": r["id"], "path": r["path"]})
+        return out
+
+    @staticmethod
+    def _possible_duplicates(con: sqlite3.Connection, video_ids: list[int]) -> dict[int, list[dict]]:
+        """Flagged near-copies of each video (the other video of every visible flagged pair)."""
+        out: dict[int, list[dict]] = {}
+        if not video_ids:
+            return out
+        q = ",".join("?" * len(video_ids))
+        for r in con.execute(
+                "SELECT n.id, n.score, n.video_a, n.video_b, a.path AS path_a, b.path AS path_b "
+                f"{neardup.VISIBLE_PAIRS} AND (n.video_a IN ({q}) OR n.video_b IN ({q})) "
+                "ORDER BY n.score DESC", video_ids + video_ids):
+            for mine, other, path in ((r["video_a"], r["video_b"], r["path_b"]),
+                                      (r["video_b"], r["video_a"], r["path_a"])):
+                if mine in video_ids:
+                    out.setdefault(mine, []).append({"video_id": other, "path": path,
+                                                     "score": r["score"], "pair_id": r["id"]})
         return out
 
     @staticmethod

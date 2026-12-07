@@ -64,6 +64,7 @@ mark { background: var(--mark); color: var(--mark-text); border-radius: 2px; pad
 .meta { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .3rem 0; font-size: .82rem; color: var(--muted); }
 .badge { display: inline-block; border: 1px solid var(--border); border-radius: 999px; padding: 0 .5rem; font-size: .78rem; color: var(--muted); }
 .badge-dup { color: var(--warn); border-color: var(--warn); }
+.badge-near { color: var(--accent); border-color: var(--accent); border-style: dashed; }
 .badge-live { color: var(--accent-text); background: var(--accent); border-color: var(--accent); margin-left: .25rem; }
 .score { font-size: .75rem; opacity: .7; margin-left: auto; font-variant-numeric: tabular-nums; }
 .actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
@@ -93,3 +94,6 @@ th { color: var(--muted); font-weight: 600; }
 .empty { color: var(--muted); padding: 1rem 0; }
 .pathlist { margin: .25rem 0 .75rem; padding-left: 1.2rem; }
 .pathlist .pathline { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.nearrow { display: flex; flex-wrap: wrap; gap: 1rem; }
+.nearitem { flex: 1 1 18rem; min-width: 0; border-top: 0; }
+.neardup-thumb { display: block; max-width: 100%; max-height: 10rem; border-radius: 4px; margin-bottom: .3rem; }
