@@ -71,13 +71,15 @@
       <div class="actions">
         <button type="submit" id="btn-ingest" class="primary">Ingest now</button>
         <button type="button" id="btn-upgrade">Upgrade library</button>
+        <button type="button" id="btn-rescan">Rescan library</button>
         <button type="button" id="btn-backfill-audio" data-stage="audio">Back-fill audio</button>
         <button type="button" id="btn-backfill-caption" data-stage="caption">Back-fill captions</button>
         <button type="button" id="btn-backfill-embed" data-stage="embed">Back-fill embeddings</button>
       </div>
       <p id="ingest-msg" class="msg" role="status"></p>
-      <p class="muted small">Limit 0 means no limit. The limit and stop time also apply to the upgrade and the back-fills. Upgrade runs the out-of-date translation, audio, caption and embedding stages in order.</p>
+      <p class="muted small">Limit 0 means no limit. The limit and stop time also apply to the upgrade and the back-fills. Upgrade runs the out-of-date translation, audio, caption and embedding stages in order. Rescan follows library files that were moved or renamed (matched by content) and marks lost ones as missing; it only updates the database and never touches the files.</p>
     </form>
+    <div id="rescan-result" class="panel" hidden></div>
     <div class="panel">
       <h3>Recent jobs</h3>
       <div id="job-list"></div>

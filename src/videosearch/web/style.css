@@ -91,3 +91,5 @@ th { color: var(--muted); font-weight: 600; }
 .dupitem:first-of-type { border-top: 0; }
 .dupitem .pathline { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
 .empty { color: var(--muted); padding: 1rem 0; }
+.pathlist { margin: .25rem 0 .75rem; padding-left: 1.2rem; }
+.pathlist .pathline { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }

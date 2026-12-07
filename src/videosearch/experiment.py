@@ -176,7 +176,7 @@ class ExpResult:
 def _videos(con: sqlite3.Connection) -> list[sqlite3.Row]:
     return con.execute(
         "SELECT id, path, sha256, fps, speech_lang FROM videos "
-        "WHERE status='done' AND duplicate_of IS NULL ORDER BY id").fetchall()
+        "WHERE status='done' AND duplicate_of IS NULL AND missing=0 ORDER BY id").fetchall()
 
 
 def _clip_rows(con: sqlite3.Connection, video_id: int) -> list[sqlite3.Row]:

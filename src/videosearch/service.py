@@ -38,6 +38,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
+from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError
 
@@ -110,20 +111,22 @@ class JobManager:
     # ---- control
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None) -> dict:
-        """Start `kind` ("ingest", "upgrade", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "upgrade", "rescan", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
             file_lock = JobLock(self.cfg.folders.data)
             file_lock.acquire(kind)                       # JobBusy if the CLI holds it
             try:
-                self.searcher.set_device("cpu")           # free the GPU for the job's models
+                if kind != "rescan":
+                    self.searcher.set_device("cpu")       # free the GPU for the job's models
                 stop = StopSignal(deadline=until)
                 job = {"kind": kind, "stage": None, "files_done": 0, "files_total": 0,
                        "current_file": None, "started": _iso(time.time()), "job_id": None,
                        "status": "running", "stopping": False, "limit": limit,
                        "until": _iso(until) if until else None,
-                       "counts": None, "failures": [], "error": None, "finished": None}
+                       "counts": None, "failures": [], "error": None, "finished": None,
+                       "report": None}
                 self._job, self._stop, self._file_lock = job, stop, file_lock
                 self._thread = threading.Thread(target=self._run, args=(job, stop), daemon=False,
                                                 name=f"job-{kind}")
@@ -156,13 +159,20 @@ class JobManager:
         con = None
         try:
             con = db.connect(cfg.folders.db_path)
-            ing = self.factory(cfg, con, stop, lambda ev: self._progress(job, ev))
-            if job["kind"] == "ingest":
-                result = ing.run(limit=job["limit"])
-            elif job["kind"] == "upgrade":
-                result = ing.upgrade(limit=job["limit"])
+            def progress(ev):
+                self._progress(job, ev)
+
+            if job["kind"] == "rescan":      # database only; no models, no stages
+                result = rescan(cfg, con, progress=progress)
+                job["report"] = result.report()
             else:
-                result = ing.backfill(job["kind"], limit=job["limit"])
+                ing = self.factory(cfg, con, stop, progress)
+                if job["kind"] == "ingest":
+                    result = ing.run(limit=job["limit"])
+                elif job["kind"] == "upgrade":
+                    result = ing.upgrade(limit=job["limit"])
+                else:
+                    result = ing.backfill(job["kind"], limit=job["limit"])
             status = "stopped" if result.stopped else "done"
             counts, failures = result.counts(), list(result.failures)
             job["job_id"] = result.job_id
@@ -316,7 +326,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         counts: dict[str, dict] = {}
         with connect() as con:
             for r in con.execute("SELECT speech_lang, text_lang FROM videos "
-                                 "WHERE status='done' AND duplicate_of IS NULL"):
+                                 "WHERE status='done' AND duplicate_of IS NULL AND missing=0"):
                 for kind, value in (("speech", r["speech_lang"]), ("text", r["text_lang"])):
                     if value:
                         entry = counts.setdefault(value.lower(), {"lang": value.lower(), "speech": 0,
@@ -332,13 +342,16 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         groups: dict[int, dict] = {}
         with connect() as con:
             for r in con.execute(
-                    "SELECT d.id AS copy_id, d.path AS copy_path, o.id AS orig_id, o.path AS orig_path "
+                    "SELECT d.id AS copy_id, d.path AS copy_path, d.missing AS copy_missing, "
+                    "o.id AS orig_id, o.path AS orig_path, o.missing AS orig_missing "
                     "FROM videos d JOIN videos o ON o.id = d.duplicate_of ORDER BY o.id, d.id"):
                 g = groups.setdefault(r["orig_id"], {
                     "original": {"video_id": r["orig_id"], "file_name": Path(r["orig_path"]).name,
-                                 "path": r["orig_path"]}, "copies": []})
+                                 "path": r["orig_path"], "missing": bool(r["orig_missing"])},
+                    "copies": []})
                 g["copies"].append({"video_id": r["copy_id"],
-                                    "file_name": Path(r["copy_path"]).name, "path": r["copy_path"]})
+                                    "file_name": Path(r["copy_path"]).name, "path": r["copy_path"],
+                                    "missing": bool(r["copy_missing"])})
         return {"groups": list(groups.values())}
 
     # ---- jobs
@@ -362,6 +375,11 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         """Run the out-of-date translate, audio, caption and embed stages on library files."""
         opts = opts or _Options()
         return start_job("upgrade", opts.limit, opts.until)
+
+    @app.post("/api/rescan")
+    def api_rescan():
+        """Re-match moved or renamed library files by hash and mark lost ones missing (database only)."""
+        return start_job("rescan", None, None)
 
     @app.post("/api/backfill")
     def api_backfill(opts: BackfillOptions):
@@ -403,7 +421,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     def api_status():
         with connect() as con:
             by_status = {r["status"]: r["n"] for r in con.execute(
-                "SELECT status, COUNT(*) AS n FROM videos GROUP BY status")}
+                "SELECT status, COUNT(*) AS n FROM videos WHERE missing=0 GROUP BY status")}
+            missing = con.execute("SELECT COUNT(*) FROM videos WHERE missing=1").fetchone()[0]
             clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
             stale = out_of_date(con)
             embed_ids = stale.get("embed", [])
@@ -419,7 +438,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         return {
             "inbox": inbox_state(),
             "library": {"videos": by_status.get("done", 0), "duplicates": by_status.get("duplicate", 0),
-                        "failed": by_status.get("failed", 0), "clips": clips,
+                        "failed": by_status.get("failed", 0), "missing": missing, "clips": clips,
                         "searchable_clips": searcher.clip_count},
             "out_of_date": {"translate": {"videos": len(stale.get("translate", []))},
                             "audio": {"videos": len(stale.get("audio", []))},

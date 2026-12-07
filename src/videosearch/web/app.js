@@ -400,9 +400,11 @@
         [{ f: g.original, label: "original" }].concat(g.copies.map(function (c) { return { f: c, label: "copy" }; }))
           .forEach(function (it) {
             grp.appendChild(h("div", { class: "dupitem" },
-              h("div", null, h("strong", null, it.f.file_name), " ", h("span", { class: "badge" }, it.label)),
+              h("div", null, h("strong", null, it.f.file_name), " ", h("span", { class: "badge" }, it.label),
+                it.f.missing ? h("span", { class: "badge badge-dup" }, "missing") : null),
               h("div", { class: "pathline" }, it.f.path),
-              makeActions({ videoId: it.f.video_id })));
+              it.f.missing ? h("p", { class: "muted small" }, "File not found. Run Rescan library after moving or restoring it.")
+                           : makeActions({ videoId: it.f.video_id })));
           });
         box.appendChild(grp);
       });
@@ -430,6 +432,7 @@
       ["Ready to ingest", ib.ready], ["Still copying", ib.waiting], ["In _failed", ib.failed]]));
     libEl.appendChild(statsList([
       ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
+      ["Missing files", lib.missing],
       ["Clips", lib.clips], ["Searchable clips", lib.searchable_clips],
       ["Out of date: translations", old.translate.videos + " videos"],
       ["Out of date: audio", old.audio.videos + " videos"],
@@ -447,7 +450,7 @@
 
   function updateControls() {
     var busy = state.running || state.external;
-    ["btn-ingest", "btn-upgrade", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
+    ["btn-ingest", "btn-upgrade", "btn-rescan", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
       .forEach(function (id) { $(id).disabled = busy; });
     $("job-badge").hidden = !busy;
     $("job-badge").textContent = state.running ? "running" : "busy";
@@ -556,7 +559,37 @@
 
   var prevRunning = null, lastStatusAt = 0, pollTimer = null;
 
+  function renderRescan(job) {
+    var box = $("rescan-result");
+    clear(box);
+    if (!job || job.kind !== "rescan") { box.hidden = true; return; }
+    box.hidden = false;
+    box.appendChild(h("h3", null, "Rescan result"));
+    if (job.status !== "done" || !job.counts) {
+      box.appendChild(h("p", { class: "msg err" }, "Rescan " + job.status + (job.error ? ": " + job.error : "")));
+      return;
+    }
+    var c = job.counts, rep = job.report || {};
+    box.appendChild(statsList([
+      ["Checked", c.checked], ["Unchanged", c.unchanged], ["Moved or renamed", c.rematched],
+      ["Missing", c.missing], ["Restored", c.restored], ["New duplicates", c.new_duplicates],
+      ["Unindexed", c.unindexed], ["Files read for hashing", c.hashed],
+      ["Skipped (changed too recently)", c.skipped_recent], ["Time", c.seconds + " s"]]));
+    function list(title, items, fmt) {
+      if (!items || !items.length) return;
+      box.appendChild(h("h4", null, title));
+      var ul = h("ul", { class: "pathlist" });
+      items.forEach(function (it) { ul.appendChild(h("li", { class: "pathline" }, fmt(it))); });
+      box.appendChild(ul);
+    }
+    list("Moved or renamed", rep.moved, function (m) { return m.from + " → " + m.to; });
+    list("Missing", rep.missing, function (p) { return p; });
+    list("New duplicates", rep.new_duplicates, function (p) { return p; });
+    list("Unindexed (move them to the inbox to ingest them)", rep.unindexed, function (p) { return p; });
+  }
+
   function onJobFinished() {
+    api("/api/jobs/current").then(function (cur) { renderRescan(cur.job); }, function () {});
     loadJobList();
     loadLanguages();
     runSearch(true);
@@ -625,6 +658,7 @@
       startJob("/api/ingest", jobOptions());
     });
     $("btn-upgrade").addEventListener("click", function () { startJob("/api/upgrade", jobOptions()); });
+    $("btn-rescan").addEventListener("click", function () { startJob("/api/rescan", {}); });
     ["btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"].forEach(function (id) {
       $(id).addEventListener("click", function () {
         var o = jobOptions();

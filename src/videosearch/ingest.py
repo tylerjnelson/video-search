@@ -471,6 +471,7 @@ class IngestResult:
     new: int = 0
     resumed: int = 0
     duplicates: int = 0
+    restored: int = 0         # an indexed file that was missing from the library came back
     done: int = 0
     failed: int = 0
     waiting: int = 0          # modified too recently (still copying)
@@ -520,7 +521,7 @@ def _pending_rows(con: sqlite3.Connection, stage: Stage) -> list[sqlite3.Row]:
     return con.execute(
         "SELECT v.id, v.path, v.sha256 FROM videos v "
         "LEFT JOIN video_stages s ON s.video_id=v.id AND s.stage=? AND s.version=? "
-        "WHERE v.status='done' AND v.duplicate_of IS NULL AND s.video_id IS NULL "
+        "WHERE v.status='done' AND v.duplicate_of IS NULL AND v.missing=0 AND s.video_id IS NULL "
         "ORDER BY v.id",
         (stage.name, stage.version),
     ).fetchall()
@@ -602,11 +603,17 @@ class Ingest:
 
         con = self.con
         original = con.execute(
-            "SELECT id, path, status FROM videos "
+            "SELECT id, path, status, missing FROM videos "
             "WHERE sha256=? AND duplicate_of IS NULL AND status IN ('processing', 'done') "
             "ORDER BY id LIMIT 1",
             (sha,),
         ).fetchone()
+
+        if original is not None and original["missing"]:
+            # The library copy was lost and this file is it again: put it back, keep the index.
+            self._restore_missing(path, original["id"])
+            result.restored += 1
+            return None
 
         if original is not None:
             same_file = original["path"] == str(path)
@@ -648,6 +655,20 @@ class Ingest:
         con.execute("COMMIT")
         result.new += 1
         return Video(vid, path, sha, self._sidecars(sha))
+
+    def _restore_missing(self, path: Path, video_id: int) -> None:
+        dest = unique_destination(self.cfg.folders.library, path.name)
+        con = self.con
+        con.execute("BEGIN")
+        try:
+            con.execute("UPDATE videos SET path=?, orig_name=?, missing=0 WHERE id=?",
+                        (str(dest), path.name, video_id))
+            self._move(path, dest)
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        con.execute("COMMIT")
+        log.info("restored %s (video %d was missing from the library)", path.name, video_id)
 
     def _record_duplicate(self, path: Path, sha: str, st: os.stat_result, original_id: int) -> None:
         dest = unique_destination(self.cfg.folders.library, path.name)

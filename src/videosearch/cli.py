@@ -33,15 +33,17 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     con = db.connect(cfg.folders.db_path)
-    rows = con.execute("SELECT status, COUNT(*) AS n FROM videos GROUP BY status").fetchall()
+    rows = con.execute("SELECT status, COUNT(*) AS n FROM videos WHERE missing=0 "
+                       "GROUP BY status").fetchall()
     counts = {r["status"]: r["n"] for r in rows}
+    missing = con.execute("SELECT COUNT(*) FROM videos WHERE missing=1").fetchone()[0]
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
     from .ingest import out_of_date
 
     stale = out_of_date(con)
     clips_no_vector = con.execute(
         "SELECT COUNT(*) FROM clips c JOIN videos v ON v.id=c.video_id "
-        "WHERE v.status='done' AND v.duplicate_of IS NULL "
+        "WHERE v.status='done' AND v.duplicate_of IS NULL AND v.missing=0 "
         "AND NOT EXISTS (SELECT 1 FROM clip_vec WHERE clip_id=c.id)").fetchone()[0]
     con.close()
 
@@ -51,6 +53,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     if counts:
         print(" (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + ")", end="")
     print(f"\nclips: {clips}")
+    if missing:
+        print(f"missing from the library: {missing} video(s) (file not found; run "
+              "`videosearch rescan` after moving or restoring them)")
     if any(stale.values()):
         every = len(set().union(*stale.values()))
         print("out of date (videos): " + ", ".join(f"{name} {len(ids)}" for name, ids in stale.items())
@@ -275,6 +280,38 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print(f"  failed: {name} (see logs/ingest.log)")
     _print_stopped(r.stopped)
     return 1 if r.failed else 0
+
+
+def cmd_rescan(args: argparse.Namespace) -> int:
+    from .rescan import rescan
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, False)
+    lock = job_lock(cfg.folders.data, "rescan")
+    con = db.connect(cfg.folders.db_path)
+    try:
+        r = rescan(cfg, con)
+    finally:
+        con.close()
+        lock.release()
+    print(f"checked {r.checked} indexed video(s): unchanged {r.unchanged}, moved or renamed "
+          f"{r.rematched}, missing {r.missing}, restored {r.restored}, new duplicates "
+          f"{r.new_duplicates}, unindexed {r.unindexed}")
+    print(f"read {r.hashed} file(s) to hash them, {r.skipped_recent} skipped (changed too "
+          f"recently), {r.seconds:.1f} s")
+    if args.verbose:
+        for old, new in r.moved:
+            print(f"  moved: {old} -> {new}")
+        for path in r.missing_paths:
+            print(f"  missing: {path}")
+        for path in r.duplicate_paths:
+            print(f"  new duplicate: {path}")
+    for path in r.unindexed_paths:
+        print(f"  unindexed: {path}")
+    if r.unindexed_paths:
+        print("unindexed files are not in the index; move them to the inbox to ingest them")
+    return 0
 
 
 def cmd_experiment(args: argparse.Namespace) -> int:
@@ -527,6 +564,12 @@ def build_parser() -> argparse.ArgumentParser:
     upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     upg.add_argument("-v", "--verbose", action="store_true", help="debug output")
     upg.set_defaults(func=cmd_upgrade)
+
+    rsc = sub.add_parser("rescan", help="re-match moved or renamed library files by hash and "
+                                        "mark lost ones as missing (only the database changes)")
+    rsc.add_argument("-v", "--verbose", action="store_true", help="list moved, missing and new "
+                                                                 "duplicate files")
+    rsc.set_defaults(func=cmd_rescan)
 
     exp = sub.add_parser("experiment", help="experiments on top of the index (nothing in the "
                                             "default pipeline changes)")

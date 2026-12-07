@@ -141,6 +141,11 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE clips ADD COLUMN translation TEXT;
     """,
+    # 3 -> 4: a library file that is no longer found (set by `rescan`; the index is kept, so a
+    # file put back is searchable again without re-ingesting)
+    """
+    ALTER TABLE videos ADD COLUMN missing INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

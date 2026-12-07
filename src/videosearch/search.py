@@ -238,7 +238,7 @@ class Searcher:
         try:
             ok = {r[0]: ((r[1] or "").lower(), (r[2] or "").lower()) for r in con.execute(
                 "SELECT c.id, v.speech_lang, v.text_lang FROM clips c JOIN videos v ON v.id=c.video_id "
-                "WHERE v.status='done' AND v.duplicate_of IS NULL")}
+                "WHERE v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")}
             ids: list[int] = []
             rows: list[np.ndarray] = []
             for cid, blob in con.execute("SELECT clip_id, embedding FROM clip_vec"):
@@ -351,7 +351,7 @@ class Searcher:
             return []
         sql = (f"SELECT {table}.rowid FROM {table} JOIN clips c ON c.id = {table}.rowid "
                f"JOIN videos v ON v.id = c.video_id WHERE {table} MATCH ? "
-               "AND v.status='done' AND v.duplicate_of IS NULL")
+               "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")
         args: list = [expr]
         if lang:
             sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
@@ -530,7 +530,7 @@ class Searcher:
                     "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
                     "c.caption, c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
                     f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
-                    "AND v.status='done' AND v.duplicate_of IS NULL", part):
+                    "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0", part):
                 out[r["id"]] = r
         return out
 
@@ -541,7 +541,7 @@ class Searcher:
             return out
         q = ",".join("?" * len(video_ids))
         for r in con.execute(f"SELECT id, duplicate_of, path FROM videos WHERE duplicate_of IN ({q}) "
-                             "ORDER BY id", video_ids):
+                             "AND missing=0 ORDER BY id", video_ids):
             out.setdefault(r["duplicate_of"], []).append({"video_id": r["id"], "path": r["path"]})
         return out
 
