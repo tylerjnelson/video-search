@@ -15,6 +15,7 @@ from videosearch.config import ensure_folders, load_config
 from videosearch.ingest import Ingest
 from videosearch.joblock import JobLock
 from videosearch.rescan import rescan
+from videosearch.winopen import display_path
 
 
 @pytest.fixture
@@ -87,6 +88,7 @@ def test_duplicates_payload_has_card_fields(cfg, con, world):
         ("d.mp4", False, 12.5, 640, 360)
     assert o["size"] == 50 and o["video_url"] == f"/api/video/{world['d']}" and o["path"].endswith("d.mp4")
     assert o["thumbnail"].startswith("/api/thumb/")
+    assert o["windows_path"] == display_path(o["path"]) and c["windows_path"] == display_path(c["path"])
     assert (c["video_id"], c["file_name"], c["missing"]) == (world["d2"], "d2.mp4", True)
     assert (c["duration"], c["width"], c["height"]) == (12.5, 640, 360)   # the original's probe data
     assert c["thumbnail"] == o["thumbnail"]            # a copy shows its original's thumbnail

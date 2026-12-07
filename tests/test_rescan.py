@@ -19,6 +19,7 @@ from videosearch.ingest import Ingest
 from videosearch.rescan import rescan
 from videosearch.search import Searcher
 from videosearch.service import create_app
+from videosearch.winopen import display_path
 from test_ingest import drop, media  # noqa: F401  (fixtures)
 from test_search import add_clip
 
@@ -340,8 +341,9 @@ def test_api_rescan_job_status_and_duplicates(cfg, con, lib, tmp_path):
     job = cur["job"]
     assert not cur["running"] and job["status"] == "done" and job["error"] is None
     assert (job["counts"]["rematched"], job["counts"]["missing"], job["counts"]["unchanged"]) == (1, 2, 1)
-    assert job["report"]["moved"] == [{"from": str(files["bravo"]), "to": str(folder / "b.mp4")}]
-    assert sorted(job["report"]["missing"]) == sorted([str(files["charlie"]), str(dup)])
+    assert job["report"]["moved"] == [{"from": display_path(str(files["bravo"])),
+                                       "to": display_path(str(folder / "b.mp4"))}]   # Windows paths for the page
+    assert sorted(job["report"]["missing"]) == sorted(display_path(str(p)) for p in (files["charlie"], dup))
     assert client.get("/api/jobs").json()["jobs"][0]["kind"] == "rescan"
 
     lib_status = client.get("/api/status").json()["library"]

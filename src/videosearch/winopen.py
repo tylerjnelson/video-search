@@ -13,6 +13,7 @@ the exact command and environment without starting anything.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import re
@@ -40,6 +41,30 @@ SCRIPT_VLC = ('Start-Process -FilePath $env:VS_EXE '
               '-ArgumentList @(("--start-time=" + $env:VS_START), ("`"" + $env:VS_PATH + "`""))')
 
 _WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+
+
+_DRIVE_MOUNT = re.compile(r"^/mnt/([A-Za-z])(?:/(.*))?$")
+
+
+def display_path(path: str) -> str:
+    """The Windows form of a path, for showing to the user.
+
+    `/mnt/<drive>/...` maps to `<DRIVE>:\\...` without a subprocess; other Linux paths go
+    through `wslpath -w` (cached); if that fails, the path is returned unchanged."""
+    if not path or _WINDOWS_PATH.match(path):
+        return path
+    m = _DRIVE_MOUNT.match(path)
+    if m:
+        return f"{m.group(1).upper()}:\\" + (m.group(2) or "").replace("/", "\\")
+    return _converted(path)
+
+
+@functools.lru_cache(maxsize=4096)
+def _converted(path: str) -> str:
+    try:
+        return to_windows_path(path)
+    except LaunchError:
+        return path
 
 
 class LaunchError(Exception):

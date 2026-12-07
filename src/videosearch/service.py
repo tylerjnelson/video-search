@@ -41,7 +41,7 @@ from .joblock import JobBusy, JobLock
 from . import manage, neardup
 from .rescan import rescan
 from .search import Searcher
-from .winopen import Launcher, LaunchError
+from .winopen import Launcher, LaunchError, display_path
 
 log = logging.getLogger(__name__)
 
@@ -169,7 +169,12 @@ class JobManager:
 
             if job["kind"] == "rescan":      # database only; no models, no stages
                 result = rescan(cfg, con, progress=progress)
-                job["report"] = result.report()
+                rep = result.report()       # shown on the page: Windows paths
+                job["report"] = {
+                    "moved": [{"from": display_path(m["from"]), "to": display_path(m["to"])}
+                              for m in rep["moved"]],
+                    **{k: [display_path(x) for x in rep[k]]
+                       for k in ("missing", "new_duplicates", "unindexed")}}
             elif job["kind"] == "neardup":   # database only, CPU only
                 result = neardup.run(cfg, con, all_videos=job["full"], progress=progress)
                 job["report"] = result.report()
@@ -327,8 +332,10 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             d = r.to_dict()
             d["thumbnail"] = f"/api/thumb/{r.clip_id}" if r.thumbnail else None
             d["video_url"] = f"/api/video/{r.video_id}"
+            d["windows_path"] = display_path(d["path"])
             for dup in d["duplicates"] + d["possible_duplicates"]:
                 dup["file_name"] = Path(dup["path"]).name
+                dup["windows_path"] = display_path(dup["path"])
             out.append(d)
         timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
         return {"query": q, "lang": lang, "device": searcher.device, "timings_ms": timings,
@@ -436,6 +443,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             "WHERE cv.sha256 = (SELECT sha256 FROM videos WHERE id=?) "
             "ORDER BY c.video_id, c.idx LIMIT 1", (video_id,)).fetchone()
         return {"video_id": v["id"], "file_name": Path(v["path"]).name, "path": v["path"],
+                "windows_path": display_path(v["path"]),
                 "duration": v["duration"], "width": v["width"], "height": v["height"],
                 "size": v["size"], "video_url": f"/api/video/{v['id']}",
                 "thumbnail": f"/api/thumb/{clip['id']}" if clip and clip["thumb_path"] else None}

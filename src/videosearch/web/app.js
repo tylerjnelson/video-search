@@ -246,7 +246,7 @@
     if (r.speech_lang) meta.appendChild(h("span", { class: "badge", title: "Speech language" }, "speech: " + r.speech_lang));
     if (r.text_lang) meta.appendChild(h("span", { class: "badge", title: "On-screen text language" }, "text: " + r.text_lang));
     if (r.has_duplicates) {
-      var names = (r.duplicates || []).map(function (d) { return d.file_name || d.path; }).join(", ");
+      var names = (r.duplicates || []).map(function (d) { return d.file_name || d.windows_path || d.path; }).join(", ");
       meta.appendChild(h("span", { class: "badge badge-dup", title: "Exact copies: " + names },
         "Duplicate ×" + (r.duplicates || []).length));
     }
@@ -254,7 +254,7 @@
     if (near.length) {
       meta.appendChild(h("span", { class: "badge badge-near",
         title: "Looks like a re-encoded or edited copy of: " + near.map(function (d) {
-          return (d.file_name || d.path) + " (similarity " + Number(d.score).toFixed(2) + ")";
+          return (d.file_name || d.windows_path || d.path) + " (similarity " + Number(d.score).toFixed(2) + ")";
         }).join(", ") }, "Possible duplicate" + (near.length > 1 ? " ×" + near.length : "")));
     }
     var sim = r.similarity == null ? "match –" : "match " + Number(r.similarity).toFixed(2);
@@ -439,7 +439,7 @@
     }
     return h("div", { class: "dupitem nearitem filecard" }, media, title,
       h("div", { class: "muted small" }, videoInfo(v)),
-      h("div", { class: "pathline" }, v.path), o.note, actions);
+      h("div", { class: "pathline" }, v.windows_path || v.path), o.note, actions);
   }
 
   function renderNearPair(p, box, refresh) {

@@ -19,7 +19,7 @@ from videosearch.config import Players, Search as SearchCfg, ensure_folders, loa
 from videosearch.joblock import JobBusy, JobLock
 from videosearch.search import Searcher
 from videosearch.service import create_app
-from videosearch.winopen import Launcher, LaunchError, to_windows_path
+from videosearch.winopen import Launcher, LaunchError, display_path, to_windows_path
 
 BASE = "http://localhost:8700"
 
@@ -87,6 +87,8 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     assert top["video_url"] == f"/api/video/{lib.a}"
     assert "«quick brown fox»" in top["snippet"] or "«quick»" in top["snippet"]
     assert top["has_duplicates"] and top["duplicates"][0]["file_name"] == "a_copy.mp4"
+    assert top["windows_path"] == display_path(top["path"])          # shown on the page
+    assert top["duplicates"][0]["windows_path"] == display_path(top["duplicates"][0]["path"])
     assert str(cfg.folders.sidecars) not in r.text
     assert top["more_total"] == 0                               # the other clip is a weak match
     assert top["similarity"] is not None and body["all"] is False
@@ -741,3 +743,25 @@ def test_static_manifest_and_icons_types(cfg):
     assert {i["purpose"] for i in icons} == {"any", "maskable"}
     for i in icons:
         assert client.get(i["src"]).status_code == 200
+
+
+def test_display_path_maps_drive_mounts_without_a_subprocess(monkeypatch):
+    from videosearch import winopen
+    monkeypatch.setattr(winopen, "to_windows_path",
+                        lambda p: (_ for _ in ()).throw(AssertionError("no wslpath call")))
+    assert display_path("/mnt/c/Users/<you>/Videos/a b (2).mp4") == "C:\\Users\\<you>\\Videos\\a b (2).mp4"
+    assert display_path("/mnt/d") == "D:\\"
+    assert display_path("E:\\v.mp4") == "E:\\v.mp4" and display_path("") == ""
+
+
+def test_display_path_other_paths_use_wslpath_and_fall_back(monkeypatch):
+    from videosearch import winopen
+    winopen._converted.cache_clear()
+    monkeypatch.setattr(winopen, "to_windows_path", lambda p: "\\\\wsl.localhost\\d" + p.replace("/", "\\"))
+    assert display_path("/srv/v.mp4") == "\\\\wsl.localhost\\d\\srv\\v.mp4"
+    winopen._converted.cache_clear()
+    def fail(p):
+        raise LaunchError("no wslpath")
+    monkeypatch.setattr(winopen, "to_windows_path", fail)
+    assert display_path("/srv/w.mp4") == "/srv/w.mp4"
+    winopen._converted.cache_clear()
