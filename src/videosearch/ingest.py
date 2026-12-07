@@ -8,7 +8,8 @@ a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Optional stages (captions) can be skipped at ingest and back-filled later on
 files already in the library (`Ingest.backfill`). They are not part of
-`pipeline_version`, since nothing downstream depends on them.
+`pipeline_version`, since nothing downstream depends on them. Embedding is
+required but can also be back-filled, for files ingested before it existed.
 
 A run can be stopped early by a time limit or a stop request (first Ctrl-C).
 The check happens before each file at each stage, so a stop always comes at
@@ -28,7 +29,9 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import caption, db, frames, ocr, segment, transcribe
+import numpy as np
+
+from . import caption, db, embed, frames, ocr, segment, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -68,6 +71,10 @@ class Stage:
     name: str = ""
     version: str = "1"
     optional: bool = False  # can be skipped at ingest and back-filled later
+    backfillable: bool = False  # required stages that can still be back-filled (embed)
+    # Stages whose output this one builds on; redoing any of them redoes this stage.
+    # None means every earlier stage.
+    needs: tuple[str, ...] | None = None
 
     def load(self) -> None:  # e.g. load a model onto the GPU
         pass
@@ -230,12 +237,62 @@ class ThumbStage(Stage):
         log.debug("thumbs %s: %d", video.path.name, len(rows))
 
 
+class EmbedStage(Stage):
+    """One vector per clip from its frames, transcript and OCR text.
+
+    Writes `embed.npy` (float16, one row per clip index) and `embed.json`, and the
+    `clip_vec` rows. Does not use captions. The version includes a hash of the
+    model and preprocessing settings, so changing them re-embeds on back-fill.
+    """
+
+    name = "embed"
+    version = f"1-{embed.settings_hash()}"
+    backfillable = True
+    needs = ("probe", "transcribe", "segment", "ocr")
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def load(self) -> None:
+        self.model = (self._factory or embed.load_model)()
+
+    def unload(self) -> None:
+        self.model = None
+        _free_gpu()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        fps = con.execute("SELECT fps FROM videos WHERE id=?", (video.id,)).fetchone()[0]
+        rows = con.execute(
+            "SELECT id, idx, start_s, end_s, transcript, ocr_text FROM clips "
+            "WHERE video_id=? ORDER BY idx", (video.id,)).fetchall()
+        vectors, info = [], {}
+        for r in rows:
+            vec, n, shortened = embed.embed_clip(
+                self.model, video.path, r["start_s"], r["end_s"], fps,
+                embed.fused_text(r["transcript"], r["ocr_text"]))
+            vectors.append(vec)
+            info[str(r["idx"])] = {"frames": n, "text_shortened": shortened}
+        arr = np.stack(vectors).astype(np.float16)
+        # Store what the sidecar holds, so a rebuild from it gives identical results.
+        embed.store_vectors(con, [r["id"] for r in rows], arr.astype(np.float32))
+        np.save(video.sidecars / "embed.npy", arr)
+        revision = getattr(self.model, "revision", None)
+        write_json(video.sidecars / "embed.json", {
+            "version": self.version, "model": embed.MODEL, "revision": revision,
+            "dims": embed.DIMS, "settings": embed.settings(), "clips": info,
+        })
+        embed.save_meta(con, revision)
+        log.debug("embed %s: %d clip(s)", video.path.name, len(rows))
+
+
 class CaptionStage(Stage):
     """Visual caption per clip; writes `captions.json` and `clips.caption`."""
 
     name = "caption"
     version = "1"
     optional = True
+    needs = ("segment",)  # no other stage uses captions, so they never trigger a re-embed
 
     def __init__(self, model_factory=None):
         self._factory = model_factory
@@ -267,9 +324,9 @@ class CaptionStage(Stage):
 
 def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
-    # OCR, thumbnails and captions work per clip, so they run after segmentation.
+    # OCR, thumbnails, embeddings and captions work per clip, so they run after segmentation.
     return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage(), ThumbStage(),
-            CaptionStage()]
+            EmbedStage(), CaptionStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -503,7 +560,8 @@ class Ingest:
         con = self.con
         # Later stages build on this one's output, so redoing it redoes them.
         pos = [s.name for s in self.stages].index(stage.name)
-        later = [s.name for s in self.stages[pos + 1:]]
+        later = [s.name for s in self.stages[pos + 1:]
+                 if s.needs is None or stage.name in s.needs]
         video.sidecars.mkdir(parents=True, exist_ok=True)
         con.execute("BEGIN")
         try:
@@ -616,14 +674,14 @@ class Ingest:
                 for r in rows]
 
     def backfill(self, stage_name: str, limit: int | None = None) -> BackfillResult:
-        """Run a skipped optional stage on files already in the library.
+        """Run a skipped optional stage (or embedding) on files already in the library.
 
         Files stay where they are; a failure is logged and the file is tried
         again on the next back-fill.
         """
         stage = next(s for s in self.stages if s.name == stage_name)
-        if not stage.optional:
-            raise ValueError(f"stage {stage_name} is not optional")
+        if not (stage.optional or stage.backfillable):
+            raise ValueError(f"stage {stage_name} cannot be back-filled")
         con = self.con
         job_id = self._start_job(stage_name, limit)
         result = BackfillResult(job_id)

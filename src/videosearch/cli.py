@@ -34,10 +34,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     rows = con.execute("SELECT status, COUNT(*) AS n FROM videos GROUP BY status").fetchall()
     counts = {r["status"]: r["n"] for r in rows}
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
-    from .ingest import CaptionStage, Ingest
+    from .ingest import CaptionStage, EmbedStage, Ingest
 
-    captions = CaptionStage()
+    captions, embeddings = CaptionStage(), EmbedStage()
     no_captions = len(Ingest(cfg, con, stages=[captions]).pending(captions))
+    no_vectors = Ingest(cfg, con, stages=[embeddings]).pending(embeddings)
+    clips_no_vector = con.execute(
+        "SELECT COUNT(*) FROM clips c JOIN videos v ON v.id=c.video_id "
+        "WHERE v.status='done' AND v.duplicate_of IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM clip_vec WHERE clip_id=c.id)").fetchone()[0]
     con.close()
 
     waiting = len(video_files(cfg.folders.inbox))
@@ -46,6 +51,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     if counts:
         print(" (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + ")", end="")
     print(f"\nclips: {clips}")
+    if no_vectors:
+        print(f"embeddings missing: {len(no_vectors)} video(s), {clips_no_vector} clip(s) "
+              "(run `videosearch embed`)")
     if no_captions:
         print(f"captions missing: {no_captions} video(s) (run `videosearch caption`)")
     return 0
@@ -172,6 +180,27 @@ def cmd_caption(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def cmd_embed(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).backfill("embed", limit=args.limit or None)
+    finally:
+        con.close()
+    print(f"embedded {r.done}, failed {r.failed}, missing from library {r.missing}, "
+          f"left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
 UNTIL_HELP = ("stop at this local time (next occurrence), after the file in progress; "
               "the rest resumes on the next run")
 
@@ -198,6 +227,12 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     cap.add_argument("-v", "--verbose", action="store_true", help="debug output")
     cap.set_defaults(func=cmd_caption)
+
+    emb = sub.add_parser("embed", help="add missing clip embeddings to library files")
+    emb.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    emb.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+    emb.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    emb.set_defaults(func=cmd_embed)
     return p
 
 

@@ -1,6 +1,6 @@
 # Local Video Semantic Search — Build Plan
 
-_Status: Phase 0 (environment and feasibility) done; Phase 1 next. No app code yet._
+_Status: Phases 0 and 1 done; Phase 2 in progress (embedding and index done)._
 
 ## 1. Goal
 
@@ -223,6 +223,8 @@ video-search/
       transcript.json        # whisper segments + words + language
       ocr.json               # per keyframe + language
       captions.json          # visual caption per clip + model
+      embed.npy              # float16 clip vectors, one row per clip index
+      embed.json             # model, revision, settings, frames used per clip
       thumbs/<clip_idx>.jpg
     logs/
 ```
@@ -281,6 +283,11 @@ video-search/
 - Start shortcut (`.bat`) and model idle-unload.
 - CLI equivalents (`videosearch ingest --limit N`, `videosearch search "…"`) for scripting and debugging.
 - **Exit criteria:** from Windows only, drop files in the inbox, click Ingest now, search, and open a result in Media Player.
+- **Progress:**
+  - [x] Embedding stage and index. `embed` runs after `thumbs` and before the optional `caption` stage, and does not depend on captions. A stage can now list what it `needs`: redoing `embed` leaves captions alone, back-filling captions leaves vectors alone. Input: 2 fps, 4 to 32 frames (even, never more than the source has; very short clips sample faster), 768 px long side, plus `Speech: …` and `On-screen text: …` (empty parts omitted). Text is cut to 1,500 tokens, and cut further if a clip would still exceed 8,192. The file name is not embedded (it is searched through FTS; the Phase 0 input did not have it), a choice to revisit in Phase 3. Vectors are L2-normalised and stored as float16 sidecars plus a sqlite-vec `clip_vec` table (float32). Migration 2 adds `clips_fts` (`unicode61 remove_diacritics 2`), `clips_fts_tri` (`trigram`) and `clip_vec`; triggers keep both FTS tables in step with transcript, OCR text, caption and file name, and delete a clip's vector with the clip. Existing clips are indexed by the migration. `meta` records model, revision, dims and the query and document instructions; model and preprocessing settings are hashed into the stage version, so `pipeline_version` changes with them. `videosearch embed [--limit N] [--until HH:MM]` back-fills the library; `status` shows missing embeddings. Measured on a 19-file, 29-clip test library (13 clips at 32 frames): 0.64 clips/s including the model load (about 1.5 s per 32-frame clip), 5.6 GiB peak VRAM allocated, no failures. Hand-made text queries ranked the expected files first (visual, spoken-topic and on-screen-script queries). Trigram search needs at least 3 characters, so one or two CJK characters match only through the vector path.
+  - [ ] Search (vector kNN, FTS5 BM25, RRF), CLI `search`.
+  - [ ] FastAPI service, ingest job queue, thumbnails and video streaming, open/explorer actions.
+  - [ ] Web page and Start shortcut; model idle-unload.
 
 ### Phase 3: Evaluation and tuning
 - Build an eval set of ≥30 queries with known correct answers, split across *visual*, *spoken*, *on-screen text*, *exact string* and *non-English content*.

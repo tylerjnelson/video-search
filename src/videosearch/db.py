@@ -1,13 +1,17 @@
 """SQLite storage: schema, migrations and connection setup.
 
-Full-text (FTS5) and vector (sqlite-vec) tables are added in a later
-migration, together with the embedding stage.
+Besides the core tables there are two FTS5 indexes (`clips_fts`, `clips_fts_tri`)
+that triggers keep in step with `clips` and the file name, and a sqlite-vec table
+(`clip_vec`) holding one vector per clip. Every connection loads sqlite-vec,
+since the clip delete trigger writes to `clip_vec`.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+
+import sqlite_vec
 
 # Each entry migrates the schema from version i to i + 1.
 MIGRATIONS: list[str] = [
@@ -81,6 +85,58 @@ MIGRATIONS: list[str] = [
         value TEXT
     );
     """,
+    # 1 -> 2: keyword indexes (kept in sync by triggers) and clip vectors
+    """
+    CREATE VIRTUAL TABLE clips_fts USING fts5(
+        transcript, ocr_text, caption, file_name,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    CREATE VIRTUAL TABLE clips_fts_tri USING fts5(
+        transcript, ocr_text, caption, file_name,
+        tokenize = 'trigram'
+    );
+    -- float32 on disk in the DB; the float16 copy lives in the embed sidecar.
+    CREATE VIRTUAL TABLE clip_vec USING vec0(clip_id INTEGER PRIMARY KEY, embedding float[2048]);
+
+    -- rowid of both FTS tables is clips.id
+    CREATE TRIGGER clips_fts_ai AFTER INSERT ON clips BEGIN
+        INSERT INTO clips_fts(rowid, transcript, ocr_text, caption, file_name)
+            SELECT new.id, new.transcript, new.ocr_text, new.caption,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+        INSERT INTO clips_fts_tri(rowid, transcript, ocr_text, caption, file_name)
+            SELECT new.id, new.transcript, new.ocr_text, new.caption,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+    END;
+    CREATE TRIGGER clips_fts_au AFTER UPDATE OF transcript, ocr_text, caption ON clips BEGIN
+        DELETE FROM clips_fts WHERE rowid = old.id;
+        DELETE FROM clips_fts_tri WHERE rowid = old.id;
+        INSERT INTO clips_fts(rowid, transcript, ocr_text, caption, file_name)
+            SELECT new.id, new.transcript, new.ocr_text, new.caption,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+        INSERT INTO clips_fts_tri(rowid, transcript, ocr_text, caption, file_name)
+            SELECT new.id, new.transcript, new.ocr_text, new.caption,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+    END;
+    CREATE TRIGGER clips_fts_ad AFTER DELETE ON clips BEGIN
+        DELETE FROM clips_fts WHERE rowid = old.id;
+        DELETE FROM clips_fts_tri WHERE rowid = old.id;
+        DELETE FROM clip_vec WHERE clip_id = old.id;
+    END;
+    CREATE TRIGGER videos_fts_name AFTER UPDATE OF orig_name ON videos BEGIN
+        UPDATE clips_fts SET file_name = new.orig_name
+            WHERE rowid IN (SELECT id FROM clips WHERE video_id = new.id);
+        UPDATE clips_fts_tri SET file_name = new.orig_name
+            WHERE rowid IN (SELECT id FROM clips WHERE video_id = new.id);
+    END;
+
+    -- Clips that exist already.
+    INSERT INTO clips_fts(rowid, transcript, ocr_text, caption, file_name)
+        SELECT c.id, c.transcript, c.ocr_text, c.caption, v.orig_name
+        FROM clips c JOIN videos v ON v.id = c.video_id;
+    INSERT INTO clips_fts_tri(rowid, transcript, ocr_text, caption, file_name)
+        SELECT c.id, c.transcript, c.ocr_text, c.caption, v.orig_name
+        FROM clips c JOIN videos v ON v.id = c.video_id;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -92,6 +148,9 @@ def connect(path: str | Path) -> sqlite3.Connection:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path, isolation_level=None)  # explicit transactions only
     con.row_factory = sqlite3.Row
+    con.enable_load_extension(True)
+    sqlite_vec.load(con)
+    con.enable_load_extension(False)
     con.execute("PRAGMA foreign_keys = ON")
     con.execute("PRAGMA busy_timeout = 5000")
     if str(path) != ":memory:":

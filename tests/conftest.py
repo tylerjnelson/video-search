@@ -95,3 +95,40 @@ def fake_captioner(monkeypatch):
     fake = FakeCaptioner()
     monkeypatch.setattr("videosearch.caption.load_model", lambda: fake)
     return fake
+
+
+class FakeEmbedder:
+    """Stands in for the embedding model: a hashed bag of words, so queries sharing
+    words with a clip's text score higher. Records what each clip was given."""
+
+    revision = "fake-rev"
+
+    def __init__(self):
+        self.calls = []  # (number of frames, fps, text) per clip
+
+    @staticmethod
+    def _vec(text: str):
+        import hashlib
+
+        import numpy as np
+
+        v = np.zeros(2048, dtype=np.float32)
+        for word in text.lower().split() or ["<empty>"]:
+            seed = int.from_bytes(hashlib.sha256(word.encode()).digest()[:8], "little")
+            v += np.random.default_rng(seed).normal(size=2048).astype(np.float32)
+        return v / np.linalg.norm(v)
+
+    def embed_clip(self, images, fps, text):
+        self.calls.append((len(images), fps, text))
+        return self._vec(text), False
+
+    def embed_query(self, text):
+        return self._vec(text)
+
+
+@pytest.fixture(autouse=True)
+def fake_embedder(monkeypatch):
+    """Default stages get a fake embedding model; tests can inspect its calls."""
+    fake = FakeEmbedder()
+    monkeypatch.setattr("videosearch.embed.load_model", lambda: fake)
+    return fake

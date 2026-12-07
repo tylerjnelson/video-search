@@ -53,7 +53,7 @@ def test_constraints():
 
 def test_cli_init_and_status(config_file: Path, capsys):
     assert main(["-c", str(config_file), "init"]) == 0
-    assert "schema v1" in capsys.readouterr().out
+    assert f"schema v{db.SCHEMA_VERSION}" in capsys.readouterr().out
     inbox = config_file.parent / "videos/inbox"
     (inbox / "a.mp4").write_bytes(b"x")
     (inbox / "notes.txt").write_text("x")
