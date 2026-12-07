@@ -475,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
                        ("embed", "re-embed every clip with a different text part")):
         e = exp_sub.add_parser(what, help=text)
         if what == "embed":
-            e.add_argument("--name", required=True, help="variant: audio, rich, composed or composed_novis")
+            e.add_argument("--name", required=True, help="variant: audio, rich, composed, composed_novis or composed_nosum")
         e.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
         e.add_argument("--force", action="store_true", help="redo files that already have output")
         e.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
@@ -495,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
     evl.add_argument("file", help="query file (see eval/queries.example.txt)")
     evl.add_argument("--variants", nargs="+", metavar="NAME",
                      help="variants to compare (default: hybrid, vector, keyword, hybrid_equal; the "
-                          "experiments audio, rich, composed, composed_novis and their _hybrid forms need `experiment embed`); "
+                          "experiments audio, rich, composed, composed_novis, composed_nosum and their _hybrid forms need `experiment embed`); "
                           "the per-query table is for the first one")
     evl.add_argument("--json", metavar="PATH", help="write all results as JSON")
     evl.add_argument("--cpu", action="store_true", help="embed the queries on the CPU")

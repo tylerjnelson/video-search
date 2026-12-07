@@ -187,6 +187,10 @@ VARIANTS: dict[str, Variant] = {v.name: v for v in (
     Variant("composed_novis", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_novis"),
             description="vector only; like composed without the visual caption"),
     Variant("composed_hybrid", matrix=matrix_loader("composed"), description="composed vectors + keyword"),
+    Variant("composed_nosum", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_nosum"),
+            description="vector only; like composed without the speech summary"),
+    Variant("composed_nosum_hybrid", matrix=matrix_loader("composed_nosum"),
+            description="composed_nosum vectors + keyword"),
 )}
 
 DEFAULT_VARIANTS = ("hybrid", "vector", "keyword", "hybrid_equal")   # the experiments are asked for

@@ -23,7 +23,8 @@ Variants:
   `On-screen text: ...`.
 * `composed`: `Description: <visual caption>`, `Speech summary: <summary>`, `Audio: <notes>`,
   `Speech (<Language>): ...`, `On-screen text: ...`; `composed_novis` is the same without the
-  Description line.
+  Description line; `composed_nosum` is `composed` without the Speech summary line (it needs only
+  `caption_visual.json` and `audio.json`).
 
 `matrix_loader(name)` gives the eval harness a clip-vector matrix in the searcher's row order.
 Each command loads one model, runs over the library and unloads it.
@@ -49,7 +50,7 @@ from .ingest import StopSignal, _free_gpu
 log = logging.getLogger(__name__)
 
 EXP_DIR = "exp"
-VARIANTS = ("audio", "rich", "composed", "composed_novis")
+VARIANTS = ("audio", "rich", "composed", "composed_novis", "composed_nosum")
 CAPTION2_VERSION = "2"          # 2: tightened prompt (caption.RICH_INSTRUCTION) and post-check
 CAPTION2_MAX_NEW_TOKENS = caption.RICH_MAX_NEW_TOKENS
 TEXT_FORMAT = "exp-text:v1"     # bump when `variant_text` changes
@@ -84,10 +85,11 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
     elif variant == "rich":
         desc = f"Description: {caption2.strip()}" if caption2 and caption2.strip() else None
         parts = [desc, audio_line, speech, on_screen]
-    elif variant in ("composed", "composed_novis"):
+    elif variant in ("composed", "composed_novis", "composed_nosum"):
         desc = f"Description: {visual.strip()}" if visual and visual.strip() \
-            and variant == "composed" else None
-        gist = f"Speech summary: {summary.strip()}" if summary and summary.strip() else None
+            and variant != "composed_novis" else None
+        gist = f"Speech summary: {summary.strip()}" if summary and summary.strip() \
+            and variant != "composed_nosum" else None
         parts = [desc, gist, audio_line, speech, on_screen]
     else:
         raise ValueError(f"unknown variant {variant!r} (available: {', '.join(VARIANTS)})")
@@ -359,15 +361,16 @@ def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSign
     def process(embedder, v, clips):
         notes = load_notes(sidecars, v["sha256"])
         captions = load_caption2(sidecars, v["sha256"]) if variant == "rich" else {}
-        visual = load_visual(sidecars, v["sha256"]) if variant == "composed" else {}
-        summaries = load_summary(sidecars, v["sha256"]) if variant.startswith("composed") else {}
+        visual = load_visual(sidecars, v["sha256"]) if variant in ("composed", "composed_nosum") else {}
+        summaries = load_summary(sidecars, v["sha256"]) \
+            if variant in ("composed", "composed_novis") else {}
         if not notes:
             raise ExperimentError("no audio.json (run `videosearch audio` first)")
         if variant == "rich" and not captions:
             raise ExperimentError("no caption2 (run `videosearch experiment caption2` first)")
-        if variant == "composed" and not visual:
+        if variant in ("composed", "composed_nosum") and not visual:
             raise ExperimentError("no caption_visual (run `videosearch experiment caption-visual`)")
-        if variant.startswith("composed") and not (
+        if variant in ("composed", "composed_novis") and not (
                 exp_dir(sidecars, v["sha256"]) / "speech_summary.json").exists():
             raise ExperimentError("no speech_summary (run `videosearch experiment speech-summary`)")
         language = audio.language_name(v["speech_lang"])

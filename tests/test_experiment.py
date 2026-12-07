@@ -277,6 +277,15 @@ def test_variant_text_composed():
     assert ex.variant_text("composed", None, None, None, None, None, " ", "") == ""
 
 
+def test_variant_text_composed_nosum():
+    args = ("hello", "SALE", "English", "loud", None, "Two men talk.", "They greet each other.")
+    t = ex.variant_text("composed_nosum", *args)
+    assert t.splitlines() == ["Description: Two men talk.", "Audio: loud",
+                              "Speech (English): hello", "On-screen text: SALE"]
+    assert ex.variant_text("composed_nosum", None, None, None, None, None, "A cat.", "x") == "Description: A cat."
+    assert ex.variant_text("composed_nosum", None, None, None, "loud", None, None, "x") == "Audio: loud"
+
+
 @needs_ffmpeg
 def test_caption_visual_uses_the_visual_prompt(library, fake_captioner):
     cfg, con = library
@@ -339,6 +348,26 @@ def test_embed_composed_variants(library, fake_embedder, fake_captioner, config_
                for t in texts)
     assert any(t.startswith("Speech summary: Someone greets") and "Description" not in t for t in texts)
     assert main(["-c", str(config_file), "experiment", "embed", "--name", "composed"]) == 0
+
+
+@needs_ffmpeg
+def test_embed_composed_nosum_needs_no_summary(library, fake_embedder, fake_captioner, config_file):
+    cfg, con = library
+    assert ex.run_embed(cfg, con, "composed_nosum").failed == 2   # no visual captions yet
+    assert main(["-c", str(config_file), "experiment", "caption-visual"]) == 0
+    fake_embedder.calls.clear()
+    assert ex.run_embed(cfg, con, "composed_nosum").done == 2     # no speech_summary.json exists
+    texts = [c[2] for c in fake_embedder.calls]
+    assert any(t.startswith("Description: A red square") for t in texts)
+    assert not any("Speech summary" in t for t in texts)
+    assert main(["-c", str(config_file), "experiment", "embed", "--name", "composed_nosum"]) == 0
+
+
+def test_composed_nosum_eval_variants_registered():
+    assert {"composed_nosum", "composed_nosum_hybrid"} <= set(ev.VARIANTS)
+    assert ev.VARIANTS["composed_nosum"].retrievers == {"vector"}
+    assert ev.VARIANTS["composed_nosum_hybrid"].retrievers == {"vector", "keyword"}
+    assert not {"composed_nosum", "composed_nosum_hybrid"} & set(ev.DEFAULT_VARIANTS)
 
 
 def test_composed_eval_variants_registered():
