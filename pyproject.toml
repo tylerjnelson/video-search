@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "accelerate>=1.16.0",
+    "fastapi>=0.165.2",
     "faster-whisper>=1.2.1",
     "lingua-language-detector>=2.2.0",
     "numpy",
@@ -16,6 +17,7 @@ dependencies = [
     "torch",
     "torchvision>=0.29.1",
     "transformers>=4.57",
+    "uvicorn>=0.55.0",
 ]
 
 [project.scripts]
@@ -49,5 +51,6 @@ explicit = true
 
 [dependency-groups]
 dev = [
+    "httpx2>=2.18.0",
     "pytest>=9.2.0",
 ]

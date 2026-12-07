@@ -1,0 +1,498 @@
+"""The local service: search API, ingest jobs, media streaming and "open" actions.
+
+One process owns the search index and runs at most one job at a time (ingest or a
+back-fill) in a background thread with its own database connection. While a job runs,
+queries embed on the CPU so they do not compete with the job's models for the GPU; the
+query model goes back to the GPU when the job ends. A file lock in the data folder
+(`joblock`) is shared with the CLI commands, so a command-line run and a web-started run
+cannot overlap.
+
+Security: the service is meant to listen on loopback only (`videosearch serve` refuses
+anything else). Because any web page open in the user's browser can still send requests to
+localhost, requests whose `Host` is not our own loopback name and port are refused
+(DNS rebinding), and so are state-changing requests whose `Origin` is not our own (cross-site
+requests). The "open" endpoints take database ids only; paths and commands never come from
+the client.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import threading
+import time
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
+from typing import Callable, Literal
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, field_validator
+
+from . import db
+from .cli import parse_until
+from .config import Config
+from .inbox import scan_inbox, video_files
+from .ingest import CaptionStage, EmbedStage, Ingest, Stage, StopSignal
+from .joblock import JobBusy, JobLock
+from .search import Searcher
+from .winopen import Launcher, LaunchError
+
+log = logging.getLogger(__name__)
+
+WEB_DIR = Path(__file__).parent / "web"
+LOOPBACK_NAMES = ("localhost", "127.0.0.1", "[::1]")
+MAX_START_SECONDS = 10_000_000
+# Fixed, so the type does not depend on the system's mime tables (browsers decide on it).
+VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
+               ".mkv": "video/x-matroska", ".mov": "video/quicktime", ".avi": "video/x-msvideo",
+               ".wmv": "video/x-ms-wmv", ".gif": "image/gif"}
+
+
+# --------------------------------------------------------------------------- jobs
+
+IngestFactory = Callable[..., Ingest]
+
+
+def default_ingest_factory(cfg: Config, con, skip_optional: bool, stop: StopSignal,
+                           progress: Callable[[dict], None]) -> Ingest:
+    return Ingest(cfg, con, skip_optional=skip_optional, stop=stop, progress=progress)
+
+
+def _iso(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+class JobManager:
+    """Runs one ingest or back-fill job at a time in a background thread."""
+
+    def __init__(self, cfg: Config, searcher: Searcher,
+                 ingest_factory: IngestFactory = default_ingest_factory):
+        self.cfg = cfg
+        self.searcher = searcher
+        self.factory = ingest_factory
+        self.home_device = searcher.device       # where queries run when no job is active
+        self._lock = threading.Lock()
+        self._job: dict | None = None            # the running job
+        self._last: dict | None = None           # the last finished job of this process
+        self._stop: StopSignal | None = None
+        self._file_lock: JobLock | None = None
+        self._thread: threading.Thread | None = None
+
+    # ---- state
+
+    def current(self) -> dict:
+        with self._lock:
+            job = self._job or self._last
+            return {"running": self._job is not None, "job": dict(job) if job else None}
+
+    def running(self) -> bool:
+        with self._lock:
+            return self._job is not None
+
+    def external_busy(self) -> bool:
+        """A job from another process (the CLI) holds the lock."""
+        with self._lock:
+            if self._job is not None:
+                return False
+        return JobLock(self.cfg.folders.data).held_elsewhere()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait for the running job (tests, shutdown); True if none is left."""
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
+        return not self.running()
+
+    # ---- control
+
+    def start(self, kind: str, *, limit: int | None, until: float | None = None,
+              skip_captions: bool = False) -> dict:
+        """Start `kind` ("ingest", "embed" or "caption"); raises `JobBusy`."""
+        with self._lock:
+            if self._job is not None:
+                raise JobBusy(f"a {self._job['kind']} job is already running")
+            file_lock = JobLock(self.cfg.folders.data)
+            file_lock.acquire(kind)                       # JobBusy if the CLI holds it
+            try:
+                self.searcher.set_device("cpu")           # free the GPU for the job's models
+                stop = StopSignal(deadline=until)
+                job = {"kind": kind, "stage": None, "files_done": 0, "files_total": 0,
+                       "current_file": None, "started": _iso(time.time()), "job_id": None,
+                       "status": "running", "stopping": False, "limit": limit,
+                       "until": _iso(until) if until else None, "skip_captions": skip_captions,
+                       "counts": None, "failures": [], "error": None, "finished": None}
+                self._job, self._stop, self._file_lock = job, stop, file_lock
+                self._thread = threading.Thread(target=self._run, args=(job, stop), daemon=False,
+                                                name=f"job-{kind}")
+                self._thread.start()
+            except BaseException:
+                self._job = self._stop = self._file_lock = None
+                file_lock.release()
+                raise
+            return dict(job)
+
+    def stop(self) -> bool:
+        """Ask the running job to stop after the current file (like the first Ctrl-C)."""
+        with self._lock:
+            if self._job is None or self._stop is None:
+                return False
+            self._stop.requested = True
+            self._job["stopping"] = True
+            return True
+
+    def _progress(self, job: dict, event: dict) -> None:
+        with self._lock:
+            job["stage"] = event["stage"]
+            job["files_done"] = event["done"]
+            job["files_total"] = event["total"]
+            job["current_file"] = event.get("file")
+
+    def _run(self, job: dict, stop: StopSignal) -> None:
+        cfg = self.cfg
+        status, counts, failures, error = "failed", None, [], None
+        con = None
+        try:
+            con = db.connect(cfg.folders.db_path)
+            ing = self.factory(cfg, con, job["skip_captions"], stop,
+                               lambda ev: self._progress(job, ev))
+            if job["kind"] == "ingest":
+                result = ing.run(limit=job["limit"])
+            else:
+                result = ing.backfill(job["kind"], limit=job["limit"])
+            status = "stopped" if result.stopped else "done"
+            counts, failures = result.counts(), list(result.failures)
+            job["job_id"] = result.job_id
+        except BaseException as e:  # the job thread must always clean up
+            error = f"{type(e).__name__}: {e}"
+            log.exception("%s job failed", job["kind"])
+        finally:
+            if con is not None:
+                con.close()
+            try:
+                self.searcher.refresh()
+            except Exception:
+                log.exception("could not reload the search index after the job")
+            try:
+                self.searcher.set_device(self.home_device)
+            except Exception:
+                log.exception("could not switch the query model back to %s", self.home_device)
+            with self._lock:
+                job.update(status=status, counts=counts, failures=failures, error=error,
+                           stage=None, current_file=None, finished=_iso(time.time()))
+                self._last, self._job, self._stop = job, None, None
+                if self._file_lock is not None:
+                    self._file_lock.release()
+                    self._file_lock = None
+
+
+# --------------------------------------------------------------------------- request models
+
+class _Options(BaseModel):
+    model_config = ConfigDict(extra="forbid")   # unknown fields (paths, commands) are errors
+    limit: int | None = None
+    until: str | None = None
+
+    @field_validator("limit")
+    @classmethod
+    def _limit(cls, v):
+        if v is not None and v < 0:
+            raise ValueError("limit must be 0 (no limit) or more")
+        return v
+
+    @field_validator("until")
+    @classmethod
+    def _until(cls, v):
+        if v in (None, ""):
+            return None
+        try:
+            parse_until(v)
+        except Exception as e:
+            raise ValueError(str(e)) from None
+        return v
+
+
+class IngestOptions(_Options):
+    skip_captions: bool = False
+
+
+class BackfillOptions(_Options):
+    stage: Literal["embed", "caption"]
+
+
+# --------------------------------------------------------------------------- app
+
+def _pending_videos(con, stage: Stage) -> list[int]:
+    """Ids of library videos that lack `stage` at its current version."""
+    return [r[0] for r in con.execute(
+        "SELECT v.id FROM videos v LEFT JOIN video_stages s "
+        "ON s.video_id=v.id AND s.stage=? AND s.version=? "
+        "WHERE v.status='done' AND v.duplicate_of IS NULL AND s.video_id IS NULL",
+        (stage.name, stage.version))]
+
+
+def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launcher | None = None,
+               ingest_factory: IngestFactory = default_ingest_factory,
+               port: int | None = None, idle_check_seconds: float = 30.0,
+               inbox_cache_seconds: float = 3.0) -> FastAPI:
+    port = cfg.search.port if port is None else port
+    searcher = searcher or Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    launcher = launcher or Launcher()
+    jobs = JobManager(cfg, searcher, ingest_factory)
+    allowed_hosts = {f"{name}:{port}" for name in LOOPBACK_NAMES}
+    allowed_origins = {f"http://{h}" for h in allowed_hosts}
+    inbox_cache: dict = {"at": -1e9, "value": None}
+
+    def connect():
+        return closing(db.connect(cfg.folders.db_path))
+
+    async def idle_loop() -> None:
+        minutes = cfg.search.idle_unload_minutes
+        while minutes > 0:
+            await asyncio.sleep(idle_check_seconds)
+            try:
+                if await asyncio.to_thread(searcher.unload_if_idle, minutes):
+                    log.info("query model unloaded after %s idle minute(s)", minutes)
+            except Exception:
+                log.exception("idle unload failed")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        task = asyncio.create_task(idle_loop())
+        yield
+        task.cancel()
+        if jobs.stop():
+            log.info("shutting down: the running job stops after the current file")
+
+    app = FastAPI(title="video-search", lifespan=lifespan, docs_url=None, redoc_url=None,
+                  openapi_url=None)
+    app.state.jobs, app.state.searcher, app.state.launcher = jobs, searcher, launcher
+
+    # ---- security
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if request.headers.get("host", "").lower() not in allowed_hosts:
+            return JSONResponse({"detail": "bad Host header"}, status_code=403)
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            origin = request.headers.get("origin")
+            if origin is not None and origin.lower() not in allowed_origins:
+                return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+        return await call_next(request)
+
+    # ---- lookups
+
+    def video_path(video_id: int) -> Path:
+        with connect() as con:
+            row = con.execute("SELECT path FROM videos WHERE id=?", (video_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "unknown video")
+        path = Path(row["path"])
+        if not path.is_file():
+            raise HTTPException(404, "the file is no longer at its recorded path")
+        return path
+
+    def launch(fn, *args) -> dict:
+        try:
+            fn(*args)
+        except LaunchError as e:
+            raise HTTPException(502, str(e)) from None
+        return {"ok": True}
+
+    # ---- search
+
+    @app.get("/api/search")
+    def api_search(q: str = "", n: int = Query(20, ge=1, le=100), lang: str | None = None):
+        results = searcher.search(q, limit=n, lang=lang)
+        out = []
+        for r in results:
+            d = r.to_dict()
+            d["thumbnail"] = f"/api/thumb/{r.clip_id}" if r.thumbnail else None
+            d["video_url"] = f"/api/video/{r.video_id}"
+            for dup in d["duplicates"]:
+                dup["file_name"] = Path(dup["path"]).name
+            out.append(d)
+        timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
+        return {"query": q, "lang": lang, "device": searcher.device, "timings_ms": timings,
+                "results": out}
+
+    @app.get("/api/languages")
+    def api_languages():
+        counts: dict[str, dict] = {}
+        with connect() as con:
+            for r in con.execute("SELECT speech_lang, text_lang FROM videos "
+                                 "WHERE status='done' AND duplicate_of IS NULL"):
+                for kind, value in (("speech", r["speech_lang"]), ("text", r["text_lang"])):
+                    if value:
+                        entry = counts.setdefault(value.lower(), {"lang": value.lower(), "speech": 0,
+                                                                  "text": 0, "videos": 0})
+                        entry[kind] += 1
+                if (r["speech_lang"] or r["text_lang"]):
+                    for value in {(r["speech_lang"] or "").lower(), (r["text_lang"] or "").lower()} - {""}:
+                        counts[value]["videos"] += 1
+        return {"languages": sorted(counts.values(), key=lambda e: (-e["videos"], e["lang"]))}
+
+    @app.get("/api/duplicates")
+    def api_duplicates():
+        groups: dict[int, dict] = {}
+        with connect() as con:
+            for r in con.execute(
+                    "SELECT d.id AS copy_id, d.path AS copy_path, o.id AS orig_id, o.path AS orig_path "
+                    "FROM videos d JOIN videos o ON o.id = d.duplicate_of ORDER BY o.id, d.id"):
+                g = groups.setdefault(r["orig_id"], {
+                    "original": {"video_id": r["orig_id"], "file_name": Path(r["orig_path"]).name,
+                                 "path": r["orig_path"]}, "copies": []})
+                g["copies"].append({"video_id": r["copy_id"],
+                                    "file_name": Path(r["copy_path"]).name, "path": r["copy_path"]})
+        return {"groups": list(groups.values())}
+
+    # ---- jobs
+
+    def start_job(kind: str, limit: int | None, until: str | None, skip_captions: bool = False):
+        until_ts = parse_until(until) if until else None
+        try:
+            job = jobs.start(kind, limit=limit or None, until=until_ts, skip_captions=skip_captions)
+        except JobBusy as e:
+            raise HTTPException(409, str(e)) from None
+        return {"started": True, "job": job}
+
+    @app.post("/api/ingest")
+    def api_ingest(opts: IngestOptions | None = None):
+        opts = opts or IngestOptions()
+        limit = cfg.ingest.default_limit if opts.limit is None else opts.limit
+        return start_job("ingest", limit, opts.until, opts.skip_captions)
+
+    @app.post("/api/backfill")
+    def api_backfill(opts: BackfillOptions):
+        return start_job(opts.stage, opts.limit, opts.until)
+
+    @app.post("/api/jobs/stop")
+    def api_stop():
+        if not jobs.stop():
+            raise HTTPException(409, "no job is running")
+        return {"stopping": True}
+
+    @app.get("/api/jobs/current")
+    def api_current():
+        return jobs.current()
+
+    @app.get("/api/jobs")
+    def api_jobs(limit: int = Query(20, ge=1, le=200)):
+        with connect() as con:
+            rows = con.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["counts"] = json.loads(d["counts"]) if d["counts"] else None
+            out.append(d)
+        return {"jobs": out}
+
+    # ---- status
+
+    def inbox_state() -> dict:
+        now = time.monotonic()
+        if now - inbox_cache["at"] >= inbox_cache_seconds:
+            scan = scan_inbox(cfg.folders.inbox, cfg.ingest.stable_seconds)
+            inbox_cache.update(at=now, value={
+                "ready": len(scan.ready), "waiting": len(scan.waiting),
+                "failed": len(video_files(cfg.folders.failed))})
+        return inbox_cache["value"]
+
+    @app.get("/api/status")
+    def api_status():
+        with connect() as con:
+            by_status = {r["status"]: r["n"] for r in con.execute(
+                "SELECT status, COUNT(*) AS n FROM videos GROUP BY status")}
+            clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
+            no_vec = _pending_videos(con, EmbedStage())
+            no_cap = _pending_videos(con, CaptionStage())
+            clips_no_vec = 0
+            for i in range(0, len(no_vec), 500):
+                part = no_vec[i:i + 500]
+                clips_no_vec += con.execute(
+                    f"SELECT COUNT(*) FROM clips WHERE video_id IN ({','.join('?' * len(part))})",
+                    part).fetchone()[0]
+        running = jobs.running()
+        cur = jobs.current()["job"] if running else None
+        return {
+            "inbox": inbox_state(),
+            "library": {"videos": by_status.get("done", 0), "duplicates": by_status.get("duplicate", 0),
+                        "failed": by_status.get("failed", 0), "clips": clips,
+                        "searchable_clips": searcher.clip_count},
+            "missing": {"embeddings": {"videos": len(no_vec), "clips": clips_no_vec},
+                        "captions": {"videos": len(no_cap)}},
+            "model": {"loaded": searcher.loaded, "device": searcher.device},
+            "job": {"running": running, "kind": cur["kind"] if cur else None,
+                    "stage": cur["stage"] if cur else None, "external": jobs.external_busy()},
+        }
+
+    # ---- media
+
+    @app.get("/api/thumb/{clip_id}")
+    def api_thumb(clip_id: int):
+        with connect() as con:
+            row = con.execute("SELECT c.thumb_path, v.sha256 FROM clips c JOIN videos v "
+                              "ON v.id=c.video_id WHERE c.id=?", (clip_id,)).fetchone()
+        if row is None or not row["thumb_path"]:
+            raise HTTPException(404, "no thumbnail")
+        root = cfg.folders.sidecars.resolve()
+        path = (root / row["sha256"] / row["thumb_path"]).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise HTTPException(404, "no thumbnail")
+        return FileResponse(path, media_type="image/jpeg",
+                            headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.api_route("/api/video/{video_id}", methods=["GET", "HEAD"])
+    def api_video(video_id: int):
+        path = video_path(video_id)
+        ctype = VIDEO_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] \
+            or "application/octet-stream"
+        return FileResponse(path, media_type=ctype)   # Starlette answers Range with 206
+
+    @app.get("/api/path/{video_id}")
+    def api_path(video_id: int):
+        with connect() as con:
+            row = con.execute("SELECT path FROM videos WHERE id=?", (video_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "unknown video")
+        try:
+            win = launcher.windows_path(row["path"])
+        except LaunchError:
+            win = None
+        return {"path": row["path"], "windows_path": win, "exists": Path(row["path"]).is_file()}
+
+    # ---- open actions (ids only)
+
+    @app.post("/api/open/{video_id}")
+    def api_open(video_id: int):
+        path = video_path(video_id)
+        return launch(launcher.open_file, str(path), cfg.players.media_player)
+
+    @app.post("/api/open_at/{clip_id}")
+    def api_open_at(clip_id: int, t: float | None = Query(None, ge=0, le=MAX_START_SECONDS,
+                                                          allow_inf_nan=False)):
+        with connect() as con:
+            row = con.execute("SELECT video_id, start_s FROM clips WHERE id=?",
+                              (clip_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "unknown clip")
+        path = video_path(row["video_id"])
+        vlc = cfg.players.vlc
+        if not vlc:
+            raise HTTPException(400, "VLC is not configured ([players] vlc in config.toml)")
+        if vlc.startswith("/") and not Path(vlc).is_file():
+            raise HTTPException(400, "VLC was not found at the configured path")
+        return launch(launcher.open_at, str(path), row["start_s"] if t is None else t, vlc)
+
+    @app.post("/api/explorer/{video_id}")
+    def api_explorer(video_id: int):
+        path = video_path(video_id)
+        return launch(launcher.show_in_explorer, str(path))
+
+    # ---- web page (last, so it never shadows /api)
+
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+    return app

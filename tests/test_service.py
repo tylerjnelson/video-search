@@ -1,0 +1,575 @@
+"""The local service: API, jobs, media, open actions and request guards (no GPU, no real launches)."""
+
+import dataclasses
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from test_ingest import drop, make_video, media  # noqa: F401  (fixtures)
+from test_search import add_clip, add_video
+from videosearch import cli, db
+from videosearch.config import Ingest as IngestCfg
+from videosearch.config import Players, Search as SearchCfg, ensure_folders, load_config
+from videosearch.joblock import JobBusy, JobLock
+from videosearch.search import Searcher
+from videosearch.service import create_app
+from videosearch.winopen import Launcher, LaunchError, to_windows_path
+
+BASE = "http://localhost:8700"
+
+
+@pytest.fixture
+def cfg(config_file):
+    c = load_config(config_file)
+    ensure_folders(c)
+    return c
+
+
+class Spy:
+    """Records launch commands instead of running them; converts paths like wslpath would."""
+
+    def __init__(self):
+        self.commands = []
+
+    def run(self, cmd):
+        self.commands.append(cmd)
+
+    def launcher(self):
+        return Launcher(runner=self.run, converter=lambda p: "C:" + p.replace("/", "\\"))
+
+
+def make_client(cfg, spy=None, **kw):
+    spy = spy or Spy()
+    app = create_app(cfg, launcher=spy.launcher(), **kw)
+    return TestClient(app, base_url=BASE), spy
+
+
+@pytest.fixture
+def lib(cfg):
+    """A library with one original (a.mp4, two clips), one copy (a_copy.mp4) and one other video."""
+    folder = cfg.folders.library
+    for name, data in (("a.mp4", bytes(range(256)) * 4), ("a_copy.mp4", b"x"), ("b.mkv", b"y" * 10)):
+        (folder / name).write_bytes(data)
+    con = db.connect(cfg.folders.db_path)
+    a = add_video(con, "a.mp4", speech="en", text="ja", path=str(folder / "a.mp4"))
+    c0 = add_clip(con, a, 0, transcript="the quick brown fox", start=0.0, end=4.0)
+    c1 = add_clip(con, a, 1, transcript="jumps over the lazy dog", start=4.0, end=9.0)
+    copy = add_video(con, "a_copy.mp4", status="duplicate", duplicate_of=a,
+                     path=str(folder / "a_copy.mp4"))
+    b = add_video(con, "b.mkv", speech="de", path=str(folder / "b.mkv"))
+    c2 = add_clip(con, b, 0, transcript="guten tag zusammen")
+    thumb = cfg.folders.sidecars / "sha-a.mp4" / "thumbs" / "0.jpg"
+    thumb.parent.mkdir(parents=True)
+    thumb.write_bytes(b"\xff\xd8jpegdata")
+    con.commit()
+    con.close()
+    return SimpleNamespace(a=a, copy=copy, b=b, c0=c0, c1=c1, c2=c2, folder=folder)
+
+
+# ------------------------------------------------------------------ search API
+
+def test_search_json_shape_and_thumbnail_url(cfg, lib):
+    client, _ = make_client(cfg)
+    r = client.get("/api/search", params={"q": "quick brown fox", "n": 5})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["query"] == "quick brown fox" and body["device"] == "cuda"
+    assert set(body["timings_ms"]) >= {"vector", "keyword", "total"}
+    top = body["results"][0]
+    assert top["video_id"] == lib.a and top["clip_id"] == lib.c0
+    assert top["thumbnail"] == f"/api/thumb/{lib.c0}"          # a URL, never a filesystem path
+    assert top["video_url"] == f"/api/video/{lib.a}"
+    assert "«quick brown fox»" in top["snippet"] or "«quick»" in top["snippet"]
+    assert top["has_duplicates"] and top["duplicates"][0]["file_name"] == "a_copy.mp4"
+    assert str(cfg.folders.sidecars) not in r.text
+    assert top["more_total"] == 1
+
+
+def test_search_language_filter_empty_query_and_limits(cfg, lib):
+    client, _ = make_client(cfg)
+    de = client.get("/api/search", params={"q": "tag", "lang": "de"}).json()["results"]
+    assert [x["video_id"] for x in de] == [lib.b]
+    assert client.get("/api/search", params={"q": "  "}).json()["results"] == []
+    assert client.get("/api/search", params={"q": "x", "n": 0}).status_code == 422
+    assert client.get("/api/search", params={"q": "x", "n": 1000}).status_code == 422
+
+
+def test_languages_and_duplicates(cfg, lib):
+    client, _ = make_client(cfg)
+    langs = {e["lang"]: e for e in client.get("/api/languages").json()["languages"]}
+    assert langs["en"] == {"lang": "en", "speech": 1, "text": 0, "videos": 1}
+    assert langs["ja"]["text"] == 1 and langs["de"]["videos"] == 1
+    groups = client.get("/api/duplicates").json()["groups"]
+    assert len(groups) == 1
+    g = groups[0]
+    assert g["original"]["video_id"] == lib.a and g["original"]["file_name"] == "a.mp4"
+    assert g["original"]["path"].endswith("a.mp4")
+    assert [(c["video_id"], c["file_name"]) for c in g["copies"]] == [(lib.copy, "a_copy.mp4")]
+
+
+# ------------------------------------------------------------------ media
+
+def test_thumbnail(cfg, lib):
+    client, _ = make_client(cfg)
+    r = client.get(f"/api/thumb/{lib.c0}")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    assert r.content == b"\xff\xd8jpegdata"
+    assert client.get(f"/api/thumb/{lib.c1}").status_code == 404     # file missing
+    assert client.get("/api/thumb/99999").status_code == 404
+
+
+def test_video_range_streaming(cfg, lib):
+    client, _ = make_client(cfg)
+    data = bytes(range(256)) * 4
+    full = client.get(f"/api/video/{lib.a}")
+    assert full.status_code == 200 and full.headers["content-type"] == "video/mp4"
+    assert full.headers["accept-ranges"] == "bytes" and full.content == data
+
+    part = client.get(f"/api/video/{lib.a}", headers={"Range": "bytes=10-19"})
+    assert part.status_code == 206
+    assert part.headers["content-range"] == f"bytes 10-19/{len(data)}"
+    assert part.content == data[10:20]
+
+    tail = client.get(f"/api/video/{lib.a}", headers={"Range": "bytes=1000-"})
+    assert tail.status_code == 206 and tail.content == data[1000:]
+    suffix = client.get(f"/api/video/{lib.a}", headers={"Range": "bytes=-5"})
+    assert suffix.status_code == 206 and suffix.content == data[-5:]
+    bad = client.get(f"/api/video/{lib.a}", headers={"Range": "bytes=5000-6000"})
+    assert bad.status_code == 416
+    assert client.head(f"/api/video/{lib.a}").status_code == 200
+    mkv = client.get(f"/api/video/{lib.b}")
+    assert mkv.headers["content-type"] == "video/x-matroska"
+
+
+def test_video_missing_file_and_unknown_id(cfg, lib):
+    client, _ = make_client(cfg)
+    (lib.folder / "b.mkv").unlink()
+    assert client.get(f"/api/video/{lib.b}").status_code == 404
+    assert client.get("/api/video/99999").status_code == 404
+
+
+def test_static_placeholder_page(cfg):
+    client, _ = make_client(cfg)
+    r = client.get("/")
+    assert r.status_code == 200 and "video-search" in r.text
+    assert client.get("/api/nope").status_code == 404
+
+
+# ------------------------------------------------------------------ open actions
+
+def test_open_default_player_command(cfg, lib, monkeypatch):
+    monkeypatch.setenv("WSLENV", "FOO/p")
+    client, spy = make_client(cfg)
+    assert client.post(f"/api/open/{lib.a}").json() == {"ok": True}
+    (cmd,) = spy.commands
+    assert cmd.argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
+    assert "explorer.exe" in cmd.argv[4] and "/select" not in cmd.argv[4]
+    assert cmd.env["VS_PATH"] == "C:" + str(lib.folder / "a.mp4").replace("/", "\\")
+    assert cmd.env["WSLENV"] == "FOO/p:VS_PATH"      # existing entries kept, ours added
+    assert str(lib.folder) not in cmd.argv[4]        # the path never appears in the script
+
+
+def test_explorer_command(cfg, lib):
+    client, spy = make_client(cfg)
+    assert client.post(f"/api/explorer/{lib.a}").status_code == 200
+    (cmd,) = spy.commands
+    assert cmd.argv[4] == 'Start-Process explorer.exe -ArgumentList ("/select,`"" + $env:VS_PATH + "`"")'
+    assert set(cmd.env) == {"VS_PATH", "WSLENV"}
+
+
+def test_open_at_uses_vlc_with_start_time(cfg, lib, tmp_path):
+    vlc = tmp_path / "vlc.exe"
+    vlc.write_bytes(b"")
+    cfg2 = dataclasses.replace(cfg, players=Players(vlc=str(vlc)))
+    client, spy = make_client(cfg2)
+    assert client.post(f"/api/open_at/{lib.c1}", params={"t": 7.5}).status_code == 200
+    assert client.post(f"/api/open_at/{lib.c1}").status_code == 200   # default: the clip's start
+    first, second = spy.commands
+    assert "--start-time=" in first.argv[4] and "$env:VS_EXE" in first.argv[4]
+    assert first.env["VS_START"] == "7.5" and second.env["VS_START"] == "4"
+    assert first.env["VS_EXE"].endswith("vlc.exe") and first.env["VS_PATH"].endswith("a.mp4")
+    assert set(first.env["WSLENV"].split(":")) >= {"VS_PATH", "VS_EXE", "VS_START"}
+
+
+def test_open_at_rejects_bad_input_and_missing_vlc(cfg, lib, tmp_path):
+    client, spy = make_client(cfg)                       # no VLC configured
+    assert client.post(f"/api/open_at/{lib.c0}").status_code == 400
+    vlc = tmp_path / "vlc.exe"
+    vlc.write_bytes(b"")
+    client, spy = make_client(dataclasses.replace(cfg, players=Players(vlc=str(vlc))))
+    for bad in ("-1", "nan", "inf", "abc", "1e12"):
+        assert client.post(f"/api/open_at/{lib.c0}", params={"t": bad}).status_code == 422
+    assert client.post("/api/open_at/99999").status_code == 404
+    gone = dataclasses.replace(cfg, players=Players(vlc=str(tmp_path / "missing.exe")))
+    client, _ = make_client(gone)
+    assert client.post(f"/api/open_at/{lib.c0}").status_code == 400
+    assert spy.commands == []
+
+
+def test_open_actions_404_when_file_gone_and_ids_only(cfg, lib):
+    client, spy = make_client(cfg)
+    (lib.folder / "a.mp4").unlink()
+    for url in (f"/api/open/{lib.a}", f"/api/explorer/{lib.a}"):
+        assert client.post(url).status_code == 404
+    assert client.post("/api/open/99999").status_code == 404
+    # Paths and commands are not accepted anywhere: ids in the URL only, extra input is ignored.
+    assert client.post("/api/open/%2Fetc%2Fpasswd").status_code in (404, 405, 422)
+    assert client.post("/api/open/abc").status_code == 422
+    client.post(f"/api/open/{lib.b}", params={"path": "/etc/passwd"}, json={"path": "/etc/passwd"})
+    assert all("passwd" not in str(c) for c in spy.commands)
+    assert spy.commands and spy.commands[0].env["VS_PATH"].endswith("b.mkv")
+
+
+def test_launch_failure_is_a_502(cfg, lib):
+    def boom(cmd):
+        raise LaunchError("powershell.exe not found")
+
+    app = create_app(cfg, launcher=Launcher(runner=boom, converter=lambda p: p))
+    client = TestClient(app, base_url=BASE)
+    r = client.post(f"/api/open/{lib.a}")
+    assert r.status_code == 502 and "powershell" in r.json()["detail"]
+
+
+def test_path_endpoint_for_copying(cfg, lib):
+    client, _ = make_client(cfg)
+    d = client.get(f"/api/path/{lib.a}").json()
+    assert d["path"].endswith("a.mp4") and d["windows_path"].startswith("C:") and d["exists"]
+    assert client.get("/api/path/99999").status_code == 404
+
+
+@pytest.mark.skipif(shutil.which("wslpath") is None, reason="needs wslpath")
+def test_wslpath_conversion_of_a_temp_file(tmp_path):
+    f = tmp_path / "odd ‘name’ 🎬.mp4"
+    f.write_bytes(b"")
+    win = to_windows_path(str(f))
+    assert win.endswith("odd ‘name’ 🎬.mp4") and "\\" in win and "/" not in win
+
+
+# ------------------------------------------------------------------ security
+
+def test_host_header_must_be_our_own_loopback_name_and_port(cfg, lib):
+    app = create_app(cfg)
+    for host, ok in (("localhost:8700", True), ("127.0.0.1:8700", True), ("[::1]:8700", True),
+                     ("evil.example:8700", False), ("localhost:9999", False), ("localhost", False),
+                     ("127.0.0.1.evil.example:8700", False), ("", False)):
+        client = TestClient(app, base_url="http://localhost:8700")
+        r = client.get("/api/status", headers={"host": host})
+        assert (r.status_code == 200) == ok, host
+        if not ok:
+            assert r.status_code == 403
+
+
+def test_post_with_foreign_origin_is_refused(cfg, lib):
+    client, spy = make_client(cfg)
+    for origin in ("http://evil.example", "http://localhost:9999", "null", "https://localhost:8700"):
+        r = client.post(f"/api/open/{lib.a}", headers={"origin": origin})
+        assert r.status_code == 403, origin
+    assert spy.commands == []
+    assert client.post(f"/api/open/{lib.a}", headers={"origin": BASE}).status_code == 200
+    assert client.post(f"/api/open/{lib.a}", headers={"origin": "http://127.0.0.1:8700"}).status_code == 200
+    assert client.post(f"/api/open/{lib.a}").status_code == 200       # no Origin: not a browser
+    # Foreign origins can still not start jobs either.
+    assert client.post("/api/ingest", headers={"origin": "http://evil.example"}).status_code == 403
+    assert client.get("/api/status", headers={"origin": "http://evil.example"}).status_code == 200
+
+
+def test_serve_refuses_non_loopback_host(config_file, capsys):
+    for host in ("0.0.0.0", "192.168.1.5", "example.com", ""):
+        assert cli.main(["-c", str(config_file), "serve", "--host", host or "::"]) == 2
+    assert "loopback" in capsys.readouterr().err
+    for host in ("127.0.0.1", "::1", "localhost", "127.0.0.2"):
+        cli.check_loopback(host)
+
+
+# ------------------------------------------------------------------ status
+
+def test_status_counts_inbox_and_missing(cfg, lib):
+    inbox = cfg.folders.inbox
+    old, fresh = inbox / "old.mp4", inbox / "fresh.mp4"
+    old.write_bytes(b"1")
+    fresh.write_bytes(b"2")
+    t = time.time() - 3600
+    os.utime(old, (t, t))
+    (inbox / "_failed").mkdir(exist_ok=True)
+    (inbox / "_failed" / "bad.mp4").write_bytes(b"3")
+    (inbox / "notes.txt").write_text("x")
+    cfg2 = dataclasses.replace(cfg, ingest=IngestCfg(stable_seconds=60))
+    client, _ = make_client(cfg2, inbox_cache_seconds=0)
+    s = client.get("/api/status").json()
+    assert s["inbox"] == {"ready": 1, "waiting": 1, "failed": 1}
+    assert s["library"]["videos"] == 2 and s["library"]["duplicates"] == 1
+    assert s["library"]["clips"] == 3 and s["library"]["searchable_clips"] == 3
+    assert s["missing"]["embeddings"] == {"videos": 2, "clips": 3}    # no stage records in this fixture
+    assert s["missing"]["captions"] == {"videos": 2}
+    assert s["model"] == {"loaded": False, "device": "cuda"}
+    assert s["job"] == {"running": False, "kind": None, "stage": None, "external": False}
+    client.get("/api/search", params={"q": "fox"})
+    assert client.get("/api/status").json()["model"]["loaded"] is True
+
+
+# ------------------------------------------------------------------ jobs (scripted fake runner)
+
+class FakeIngest:
+    """Stands in for `Ingest`: reports progress, then waits until released or stopped."""
+
+    release = threading.Event()
+    started = threading.Event()
+    seen_device = None
+    calls = []
+    searcher = None
+
+    def __init__(self, cfg, con, skip_optional, stop, progress):
+        self.stop, self.progress, self.skip = stop, progress, skip_optional
+
+    def _go(self, kind, limit):
+        type(self).calls.append((kind, limit, self.skip, self.stop.deadline))
+        type(self).seen_device = type(self).searcher.device
+        self.progress({"stage": "probe", "done": 0, "total": 3, "file": None})
+        self.progress({"stage": "probe", "done": 1, "total": 3, "file": "b.mp4"})
+        type(self).started.set()
+        while not self.stop.requested and not type(self).release.wait(0.01):
+            pass
+        return SimpleNamespace(stopped="interrupted" if self.stop.requested else None, job_id=7,
+                               counts=lambda: {"done": 1}, failures=[])
+
+    def run(self, limit=None):
+        return self._go("ingest", limit)
+
+    def backfill(self, stage, limit=None):
+        return self._go(stage, limit)
+
+
+@pytest.fixture
+def fake(cfg, lib):
+    FakeIngest.release, FakeIngest.started = threading.Event(), threading.Event()
+    FakeIngest.calls, FakeIngest.seen_device = [], None
+    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    FakeIngest.searcher = searcher
+    client, spy = make_client(cfg, searcher=searcher, ingest_factory=FakeIngest)
+    yield client, searcher
+    FakeIngest.release.set()
+    client.app.state.jobs.wait(10)
+
+
+def finish(client):
+    FakeIngest.release.set()
+    assert client.app.state.jobs.wait(10)
+
+
+def test_job_lifecycle_progress_and_device_switch(fake):
+    client, searcher = fake
+    assert client.get("/api/jobs/current").json() == {"running": False, "job": None}
+    assert searcher.device == "cuda"
+    r = client.post("/api/ingest", json={"limit": 5, "until": "23:59", "skip_captions": True})
+    assert r.status_code == 200 and r.json()["started"]
+    assert FakeIngest.started.wait(10)
+    cur = client.get("/api/jobs/current").json()
+    job = cur["job"]
+    assert cur["running"] and job["kind"] == "ingest" and job["stage"] == "probe"
+    assert (job["files_done"], job["files_total"], job["current_file"]) == (1, 3, "b.mp4")
+    assert job["started"].endswith("Z") and job["status"] == "running"
+    assert FakeIngest.calls[0][:3] == ("ingest", 5, True) and FakeIngest.calls[0][3] is not None
+    assert FakeIngest.seen_device == "cpu" and searcher.device == "cpu"      # GPU left to the job
+    assert client.get("/api/search", params={"q": "fox"}).json()["device"] == "cpu"
+    assert client.get("/api/status").json()["job"]["running"] is True
+
+    finish(client)
+    cur = client.get("/api/jobs/current").json()
+    assert not cur["running"] and cur["job"]["status"] == "done" and cur["job"]["job_id"] == 7
+    assert cur["job"]["counts"] == {"done": 1}
+    assert searcher.device == "cuda"                                         # back on the GPU
+
+
+def test_default_limit_comes_from_config_and_zero_means_none(fake):
+    client, _ = fake
+    client.post("/api/ingest")
+    assert FakeIngest.started.wait(10)
+    finish(client)
+    assert FakeIngest.calls[-1][1] == 500
+    FakeIngest.release.clear()
+    FakeIngest.started.clear()
+    client.post("/api/ingest", json={"limit": 0})
+    assert FakeIngest.started.wait(10)
+    finish(client)
+    assert FakeIngest.calls[-1][1] is None
+
+
+def test_second_job_gets_409_while_one_runs(fake):
+    client, _ = fake
+    client.post("/api/ingest", json={})
+    assert FakeIngest.started.wait(10)
+    for r in (client.post("/api/ingest", json={}),
+              client.post("/api/backfill", json={"stage": "embed"})):
+        assert r.status_code == 409
+    finish(client)
+    assert client.post("/api/backfill", json={"stage": "caption", "limit": 3}).status_code == 200
+    finish(client)
+    assert FakeIngest.calls[-1][:2] == ("caption", 3)
+
+
+def test_409_when_another_process_holds_the_lock(fake, cfg):
+    client, searcher = fake
+    other = JobLock(cfg.folders.data)
+    other.acquire("ingest")
+    try:
+        r = client.post("/api/ingest", json={})
+        assert r.status_code == 409 and "ingest" in r.json()["detail"]
+        assert client.get("/api/status").json()["job"]["external"] is True
+        assert searcher.device == "cuda" and FakeIngest.calls == []
+    finally:
+        other.release()
+    assert client.get("/api/status").json()["job"]["external"] is False
+    assert client.post("/api/ingest", json={}).status_code == 200
+    finish(client)
+
+
+def test_cli_cannot_start_while_the_service_runs_a_job(fake, cfg, config_file, capsys):
+    client, _ = fake
+    client.post("/api/ingest", json={})
+    assert FakeIngest.started.wait(10)
+    for command in ("ingest", "caption", "embed"):
+        assert cli.main(["-c", str(config_file), command]) == 3
+    assert "already running" in capsys.readouterr().err
+    finish(client)
+
+
+def test_cli_runs_release_the_lock(config_file):
+    # With an empty library and inbox every command finishes at once.
+    assert cli.main(["-c", str(config_file), "embed"]) == 0
+    assert cli.main(["-c", str(config_file), "ingest"]) == 0
+    cfg = load_config(config_file)
+    lock = JobLock(cfg.folders.data)
+    lock.acquire("test")                      # would raise JobBusy if a command had kept it
+    lock.release()
+
+
+def test_stop_request(fake):
+    client, _ = fake
+    assert client.post("/api/jobs/stop").status_code == 409          # nothing running
+    client.post("/api/ingest", json={})
+    assert FakeIngest.started.wait(10)
+    assert client.post("/api/jobs/stop").json() == {"stopping": True}
+    assert client.get("/api/jobs/current").json()["job"]["stopping"] is True
+    assert client.app.state.jobs.wait(10)
+    job = client.get("/api/jobs/current").json()["job"]
+    assert job["status"] == "stopped"
+
+
+def test_job_option_validation_and_ids_only(fake):
+    client, _ = fake
+    bad = [("/api/ingest", {"until": "25:00"}), ("/api/ingest", {"until": "soon"}),
+           ("/api/ingest", {"limit": -1}), ("/api/ingest", {"path": "/mnt/c"}),
+           ("/api/ingest", {"command": "rm -rf /"}),
+           ("/api/backfill", {"stage": "probe"}), ("/api/backfill", {}),
+           ("/api/backfill", {"stage": "embed", "path": "/x"})]
+    for url, body in bad:
+        assert client.post(url, json=body).status_code == 422, (url, body)
+    assert FakeIngest.calls == []
+
+
+def test_failed_job_is_reported_and_releases_everything(cfg, lib):
+    class Boom(FakeIngest):
+        def run(self, limit=None):
+            raise RuntimeError("disk on fire")
+
+    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    client, _ = make_client(cfg, searcher=searcher, ingest_factory=Boom)
+    client.post("/api/ingest", json={})
+    assert client.app.state.jobs.wait(10)
+    job = client.get("/api/jobs/current").json()["job"]
+    assert job["status"] == "failed" and "disk on fire" in job["error"]
+    assert searcher.device == "cuda"
+    JobLock(cfg.folders.data).acquire("later")      # lock is free again
+
+
+# ------------------------------------------------------------------ jobs (real ingest, fake models)
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_real_ingest_job_then_searchable(cfg, media):
+    client, _ = make_client(cfg, inbox_cache_seconds=0)
+    drop(media["red"], cfg.folders.inbox, "red.mp4")
+    assert client.get("/api/status").json()["inbox"]["ready"] == 1
+    assert client.get("/api/search", params={"q": "hello there"}).json()["results"] == []
+
+    r = client.post("/api/ingest", json={"limit": 10})
+    assert r.status_code == 200
+    assert client.app.state.jobs.wait(120)
+    job = client.get("/api/jobs/current").json()["job"]
+    assert job["status"] == "done" and job["counts"]["done"] == 1 and job["error"] is None
+
+    found = client.get("/api/search", params={"q": "hello there"}).json()["results"]
+    assert [x["file_name"] for x in found] == ["red.mp4"]
+    assert client.get(found[0]["thumbnail"]).status_code == 200
+    s = client.get("/api/status").json()
+    assert s["inbox"]["ready"] == 0 and s["library"]["videos"] == 1
+    assert s["missing"]["embeddings"]["videos"] == 0
+    listed = client.get("/api/jobs", params={"limit": 5}).json()["jobs"]
+    assert listed[0]["kind"] == "ingest" and listed[0]["status"] == "done"
+    assert listed[0]["counts"]["done"] == 1
+    assert client.get("/api/jobs", params={"limit": 0}).status_code == 422
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_ingest_progress_callback(cfg, media):
+    from videosearch.ingest import Ingest
+
+    drop(media["red"], cfg.folders.inbox, "red.mp4")
+    events = []
+    con = db.connect(cfg.folders.db_path)
+    Ingest(cfg, con, progress=events.append).run()
+    con.close()
+    stages = [e["stage"] for e in events]
+    assert stages[0] == "register" and "embed" in stages and "caption" in stages
+    assert {"stage": "embed", "done": 0, "total": 1, "file": None} in events
+    assert {"stage": "embed", "done": 0, "total": 1, "file": "red.mp4"} in events
+    assert {"stage": "embed", "done": 1, "total": 1, "file": None} in events
+
+
+def test_progress_callback_errors_do_not_stop_a_run(cfg):
+    from videosearch.ingest import Ingest
+
+    def bad(event):
+        raise RuntimeError("page gone")
+
+    con = db.connect(cfg.folders.db_path)
+    r = Ingest(cfg, con, progress=bad).run()
+    con.close()
+    assert r.done == 0 and r.failed == 0
+
+
+# ------------------------------------------------------------------ idle unload
+
+def test_idle_unload_background_task(cfg, lib):
+    cfg2 = dataclasses.replace(cfg, search=SearchCfg(idle_unload_minutes=1))
+    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    app = create_app(cfg2, searcher=searcher, idle_check_seconds=0.05)
+    with TestClient(app, base_url=BASE) as client:          # the context runs the app's lifespan
+        client.get("/api/search", params={"q": "fox"})
+        assert searcher.loaded
+        time.sleep(0.2)
+        assert searcher.loaded                              # used just now: stays
+        searcher.last_used = time.time() - 120
+        for _ in range(100):
+            if not searcher.loaded:
+                break
+            time.sleep(0.05)
+        assert not searcher.loaded
+        assert client.get("/api/search", params={"q": "fox"}).json()["results"]   # reloads lazily
+        assert searcher.loaded
+
+
+def test_idle_unload_disabled_with_zero_minutes(cfg, lib):
+    cfg2 = dataclasses.replace(cfg, search=SearchCfg(idle_unload_minutes=0))
+    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    app = create_app(cfg2, searcher=searcher, idle_check_seconds=0.02)
+    with TestClient(app, base_url=BASE) as client:
+        client.get("/api/search", params={"q": "fox"})
+        searcher.last_used = time.time() - 10_000
+        time.sleep(0.2)
+        assert searcher.loaded

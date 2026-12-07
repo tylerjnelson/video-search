@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from . import __version__, db
 from .config import Config, ConfigError, ensure_folders, load_config
 from .inbox import video_files
+from .joblock import JobBusy, job_lock
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -141,6 +142,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     ensure_folders(cfg)
     setup_logging(cfg, args.verbose)
     limit = cfg.ingest.default_limit if args.limit is None else args.limit
+    lock = job_lock(cfg.folders.data, "ingest")
     stop = _make_stop(args)
     con = db.connect(cfg.folders.db_path)
     try:
@@ -149,6 +151,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 limit=limit or None)
     finally:
         con.close()
+        lock.release()
     print(
         f"done {r.done}, new {r.new}, resumed {r.resumed}, duplicates {r.duplicates}, "
         f"failed {r.failed}; still copying {r.waiting}, changed while hashing {r.changed}, "
@@ -166,6 +169,7 @@ def cmd_caption(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ensure_folders(cfg)
     setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "caption")
     stop = _make_stop(args)
     con = db.connect(cfg.folders.db_path)
     try:
@@ -173,6 +177,7 @@ def cmd_caption(args: argparse.Namespace) -> int:
             r = Ingest(cfg, con, stop=stop).backfill("caption", limit=args.limit or None)
     finally:
         con.close()
+        lock.release()
     print(f"captioned {r.done}, failed {r.failed}, missing from library {r.missing}, "
           f"left for next run {r.left_for_next_run}")
     for name in r.failures:
@@ -187,6 +192,7 @@ def cmd_embed(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ensure_folders(cfg)
     setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "embed")
     stop = _make_stop(args)
     con = db.connect(cfg.folders.db_path)
     try:
@@ -194,6 +200,7 @@ def cmd_embed(args: argparse.Namespace) -> int:
             r = Ingest(cfg, con, stop=stop).backfill("embed", limit=args.limit or None)
     finally:
         con.close()
+        lock.release()
     print(f"embedded {r.done}, failed {r.failed}, missing from library {r.missing}, "
           f"left for next run {r.left_for_next_run}")
     for name in r.failures:
@@ -241,6 +248,39 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_loopback(host: str) -> None:
+    """The service has no login, so it only listens on the loopback interface."""
+    import ipaddress
+
+    try:
+        ok = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        ok = False
+    if not ok:
+        raise ConfigError(f"refusing to listen on {host!r}: the service only binds to a "
+                          "loopback address (127.0.0.1, ::1 or localhost)")
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from .search import Searcher
+    from .service import create_app
+
+    cfg = load_config(args.config)
+    host = args.host or cfg.search.host
+    port = args.port or cfg.search.port
+    check_loopback(host)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    db.connect(cfg.folders.db_path).close()   # create / migrate before serving
+    searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
+    print(f"{searcher.clip_count} clip(s) loaded; serving on http://{host}:{port}", flush=True)
+    uvicorn.run(create_app(cfg, searcher=searcher, port=port), host=host, port=port,
+                log_level="info", access_log=False)
+    return 0
+
+
 UNTIL_HELP = ("stop at this local time (next occurrence), after the file in progress; "
               "the rest resumes on the next run")
 
@@ -281,6 +321,12 @@ def build_parser() -> argparse.ArgumentParser:
     sea.add_argument("--cpu", action="store_true", help="embed the query on the CPU")
     sea.add_argument("--json", action="store_true", help="print results as JSON")
     sea.set_defaults(func=cmd_search)
+
+    srv = sub.add_parser("serve", help="run the local search service (API and web page)")
+    srv.add_argument("--host", help="loopback address to listen on (default from config)")
+    srv.add_argument("--port", type=int, help="port (default from config, 8700)")
+    srv.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    srv.set_defaults(func=cmd_serve)
     return p
 
 
@@ -291,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"videosearch: {e}", file=sys.stderr)
         return 2
+    except JobBusy as e:
+        print(f"videosearch: {e}; wait for it to finish (or stop it) and try again", file=sys.stderr)
+        return 3
     except KeyboardInterrupt:
         print("\nvideosearch: aborted; the file in progress starts its current stage again "
               "on the next run", file=sys.stderr)

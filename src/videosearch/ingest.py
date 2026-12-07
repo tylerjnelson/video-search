@@ -28,6 +28,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -395,13 +396,24 @@ def _utc_now() -> str:
 
 class Ingest:
     def __init__(self, cfg: Config, con: sqlite3.Connection, stages: list[Stage] | None = None,
-                 skip_optional: bool = False, stop: StopSignal | None = None):
+                 skip_optional: bool = False, stop: StopSignal | None = None,
+                 progress: Callable[[dict], None] | None = None):
         self.cfg = cfg
         self.con = con
         self.stages = default_stages() if stages is None else stages
         self.skip_optional = skip_optional  # e.g. --skip-captions
         self.stop = stop or StopSignal()
+        self.progress = progress  # called with {stage, done, total, file} as the run advances
         self.version = pipeline_version(self.stages)
+
+    def _report(self, stage: str, done: int, total: int, file: str | None = None) -> None:
+        """Tell the progress callback (if any) where the run is; its errors never stop a run."""
+        if self.progress is None:
+            return
+        try:
+            self.progress({"stage": stage, "done": done, "total": total, "file": file})
+        except Exception:
+            log.debug("progress callback failed", exc_info=True)
 
     def _stopping(self, result: IngestResult | BackfillResult) -> bool:
         """True once the run should stop; logs the reason the first time."""
@@ -594,7 +606,9 @@ class Ingest:
                 ready = ready[:limit]
 
             batch: list[Video] = []
+            self._report("register", 0, len(ready))
             for i, path in enumerate(ready):
+                self._report("register", i, len(ready), path.name)
                 if self._stopping(result):
                     result.left_for_next_run += len(ready) - i
                     break
@@ -609,6 +623,7 @@ class Ingest:
                     continue
                 if video is not None:
                     batch.append(video)
+            self._report("register", len(ready), len(ready))
 
             active = [s for s in self.stages if not (s.optional and self.skip_optional)]
             for stage in active:
@@ -618,17 +633,20 @@ class Ingest:
                 if not todo:
                     continue
                 log.info("stage %s: %d file(s)", stage.name, len(todo))
+                self._report(stage.name, 0, len(todo))
                 stage.load()
                 try:
-                    for video in todo:
+                    for i, video in enumerate(todo):
                         if self._stopping(result):
                             break
+                        self._report(stage.name, i, len(todo), video.path.name)
                         err = self._run_stage(stage, video)
                         if err is not None:
                             self._fail(video, video.path, stage.name, err)
                             result.failed += 1
                             result.failures.append(video.path.name)
                             batch.remove(video)
+                    self._report(stage.name, len(todo), len(todo))
                 finally:
                     stage.unload()
 
@@ -702,12 +720,14 @@ class Ingest:
                 result.left_for_next_run += len(present)
             elif present:
                 log.info("stage %s: %d file(s)", stage.name, len(present))
+                self._report(stage.name, 0, len(present))
                 stage.load()
                 try:
                     for i, video in enumerate(present):
                         if self._stopping(result):
                             result.left_for_next_run += len(present) - i
                             break
+                        self._report(stage.name, i, len(present), video.path.name)
                         err = self._run_stage(stage, video)
                         if err is None:
                             result.done += 1
@@ -717,6 +737,7 @@ class Ingest:
                         log.debug("".join(traceback.format_exception(err)).rstrip())
                         result.failed += 1
                         result.failures.append(video.path.name)
+                    self._report(stage.name, len(present), len(present))
                 finally:
                     stage.unload()
             status = "stopped" if result.stopped else "done"

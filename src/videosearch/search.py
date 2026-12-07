@@ -141,6 +141,7 @@ class Searcher:
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
         self._embedder = None
         self._model_lock = threading.Lock()
+        self._data_lock = threading.Lock()   # keeps refresh() from swapping the arrays mid-search
         self._ids = np.zeros(0, dtype=np.int64)
         self._matrix = np.zeros((0, embed.DIMS), dtype=np.float16)
         self._langs: dict[int, tuple[str, str]] = {}   # clip id -> (speech, text), lower-case
@@ -174,7 +175,8 @@ class Searcher:
                 con.close()
         matrix = np.stack(rows) if rows else np.zeros((0, embed.DIMS), dtype=np.float16)
         ids_arr = np.asarray(ids, dtype=np.int64)
-        self._ids, self._matrix, self._langs, self._masks = ids_arr, matrix, ok, {}
+        with self._data_lock:
+            self._ids, self._matrix, self._langs, self._masks = ids_arr, matrix, ok, {}
         return len(ids)
 
     @property
@@ -241,17 +243,19 @@ class Searcher:
         if not len(self._ids):
             return []
         q = self._query_vector(query)
-        if q.shape[0] != self._matrix.shape[1]:
-            raise RuntimeError("query vector size does not match the index")
-        scores = np.empty(len(self._ids), dtype=np.float32)
-        for i in range(0, len(self._ids), CHUNK):
-            scores[i:i + CHUNK] = self._matrix[i:i + CHUNK].astype(np.float32) @ q
-        if lang:
-            scores = np.where(self._lang_mask(lang), scores, -np.inf)
+        with self._data_lock:
+            ids, matrix = self._ids, self._matrix
+            if q.shape[0] != matrix.shape[1]:
+                raise RuntimeError("query vector size does not match the index")
+            scores = np.empty(len(ids), dtype=np.float32)
+            for i in range(0, len(ids), CHUNK):
+                scores[i:i + CHUNK] = matrix[i:i + CHUNK].astype(np.float32) @ q
+            if lang:
+                scores = np.where(self._lang_mask(lang), scores, -np.inf)
         n = min(CANDIDATES, len(scores))
         top = np.argpartition(-scores, n - 1)[:n]
         top = top[np.argsort(-scores[top], kind="stable")]
-        return [int(self._ids[i]) for i in top if np.isfinite(scores[i])]
+        return [int(ids[i]) for i in top if np.isfinite(scores[i])]
 
     @staticmethod
     def _fts_ranking(con: sqlite3.Connection, table: str, expr: str | None,

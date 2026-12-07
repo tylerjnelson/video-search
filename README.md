@@ -28,7 +28,7 @@ Local semantic search over a video library. Videos are split into clips, and eac
 6. **embed**: one 2048-d vector per clip from its frames (2 per second, at most 32, long side at most 768 px) plus its speech and on-screen text (Qwen3-VL-Embedding-2B). Captions are not used, so embedding never waits for them. Vectors go to sqlite-vec and to an `embed.npy` sidecar (so the index can be rebuilt without the GPU). A keyword index (FTS5, word and trigram) over transcript, on-screen text, caption and file name is kept in step automatically. Files already in the library from before this stage are filled in with `videosearch embed [--limit N] [--until HH:MM]`; `videosearch status` shows how many are missing.
 7. **caption**: a short visual description of each clip (Qwen3-VL-2B-Instruct on 8 frames). Optional: `--skip-captions` makes a large import about twice as fast, and `videosearch caption [--limit N] [--until HH:MM]` adds the missing captions later to files already in the library. `videosearch status` shows how many are missing.
 
-Results go to SQLite (`data/library.db`) and per-video JSON sidecars and thumbnails (`data/sidecars/<sha256>/`). Finished files move to the library folder, exact duplicates are recorded, and failed files move to `<inbox>/_failed/` with a log. The web UI comes in a later step.
+Results go to SQLite (`data/library.db`) and per-video JSON sidecars and thumbnails (`data/sidecars/<sha256>/`). Finished files move to the library folder, exact duplicates are recorded, and failed files move to `<inbox>/_failed/` with a log. The web page comes in a later step (see Service).
 
 Stopping early: `--until 07:00` stops the run at that time (the next 07:00), and Ctrl-C asks it to stop (press it again to abort at once). Either way the run stops after the file it is working on: files that finished every stage move to the library, and the rest stay in the inbox and continue from where they were on the next run.
 
@@ -39,6 +39,16 @@ Stopping early: `--until 07:00` stops the run at that time (the next 07:00), and
 - Keyword terms are OR-ed and ranked by BM25, so partial matches still show up; `"quoted text"` is matched as a phrase. Any text is safe to type: it never reaches FTS5 as syntax. Trigram search needs 3 or more characters, so one or two CJK characters are matched by the vector retriever only.
 - `--lang ja` keeps videos whose speech or on-screen text language is `ja`. Duplicate records are not listed; the original is shown instead.
 - The query embedder loads on the GPU by default; `--cpu` uses the CPU (slower, but does not need the GPU). `--json` prints every field, including per-retriever ranks and timings.
+
+## Service
+`videosearch serve [--host H] [--port N] [-v]` starts the local service (default `127.0.0.1:8700`, from `[search]` in `config.toml`). It keeps the index and the query model in memory, runs ingest and back-fill jobs, and serves the JSON API and, at `/`, the web page (a placeholder for now).
+
+- **Search:** `GET /api/search?q=&n=&lang=` (results as in `search --json`; thumbnails are URLs, snippets keep the «» markers for the page to escape and highlight), `GET /api/languages`, `GET /api/duplicates`.
+- **Jobs:** `POST /api/ingest` `{limit, until: "HH:MM", skip_captions}`, `POST /api/backfill` `{stage: "embed"|"caption", limit, until}`, `POST /api/jobs/stop` (stops after the current file, like the first Ctrl-C), `GET /api/jobs/current` (kind, stage, files done/total, current file), `GET /api/jobs?limit=`. One job at a time: a lock file in the data folder is shared with the `ingest`, `caption` and `embed` commands, so a command-line run and a web-started run cannot overlap (HTTP 409, or exit code 3 on the command line). While a job runs, queries embed on the CPU; afterwards the model returns to the GPU and the index is reloaded. The query model unloads after `idle_unload_minutes` without queries (0 = never).
+- **Status:** `GET /api/status`: inbox files ready or still copying, library counts, clips missing embeddings or captions, model device, running job. Cheap enough to poll every few seconds.
+- **Media:** `GET /api/thumb/{clip_id}`, `GET /api/video/{video_id}` (HTTP Range, so `<video>` can seek), `GET /api/path/{video_id}` (WSL and Windows path, for "copy path").
+- **Open actions** (POST, database ids only): `/api/open/{video_id}` (default player), `/api/open_at/{clip_id}?t=seconds` (VLC from `[players] vlc`), `/api/explorer/{video_id}` (Explorer with the file selected). They start Windows programs through `powershell.exe Start-Process`, passing the path in an environment variable (listed in `WSLENV`) so unusual file names survive. A file that is no longer at its recorded path gives 404.
+- **Security:** the service only binds to loopback and refuses other hosts. Requests whose `Host` is not `localhost`, `127.0.0.1` or `[::1]` with the configured port are rejected (DNS rebinding), and so are POSTs carrying a foreign `Origin` (other websites cannot start jobs or open files). The client never supplies paths or commands.
 
 ## Contributing / repo hygiene
 This is a public repo. Secrets and personal or machine-specific details are never committed.
