@@ -17,6 +17,10 @@ logs/
 *.sqlite
 *.sqlite3
 
+# --- Generated Windows shortcuts (hold machine-specific values; the template stays) ---
+*.bat
+!*.example.bat
+
 # --- Models and caches ---
 models/
 .cache/

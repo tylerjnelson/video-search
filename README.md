@@ -59,6 +59,14 @@ Start the service and open <http://localhost:8700>. Plain HTML/CSS/JS served by 
 - **Duplicates:** groups of identical files, each with Open, Show in Explorer and Copy path.
 - **Ingest:** inbox files (ready / still copying), library counts, missing embeddings and captions; Ingest now (limit, stop time, skip captions), back-fill buttons, live progress with Stop, and recent jobs. If a command-line run holds the job lock, the page says so. When a job ends the current search is re-run.
 
+## Start shortcut
+`videosearch shortcut [--out DIR] [--start-menu] [--desktop] [--distro NAME] [--project DIR]` generates a Windows `.bat` from the current environment (WSL distro from `$WSL_DISTRO_NAME`, this checkout, the config file in use, the port from `[search]`) and prints where it wrote it. By default it goes into the data folder (git-ignored); `--start-menu` and `--desktop` write `Video search.bat` into the Windows Start Menu Programs or Desktop folder, so you can double-click it or pin it. Generated `.bat` files hold machine-specific values and are never committed.
+
+- **What it does:** if the service already answers on `http://127.0.0.1:<port>/api/status` it just opens `http://localhost:<port>/` in the default browser. Otherwise it starts `.venv/bin/videosearch --config <config> serve` through `wsl.exe` in its own minimized console window, polls until the service answers (up to 60 seconds, then shows a message), and opens the page.
+- **Closing that minimized window stops the service.** The window is also what keeps WSL from shutting the distro down while the service runs. The window's first line says so.
+- It uses `curl.exe`, which ships with Windows 10 and 11.
+- To edit by hand instead, copy `scripts/windows/videosearch-start.example.bat` and fill in `<distro>`, `<project>` and `<config>`.
+
 ## Contributing / repo hygiene
 This is a public repo. Secrets and personal or machine-specific details are never committed.
 

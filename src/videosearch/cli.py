@@ -275,9 +275,34 @@ def cmd_serve(args: argparse.Namespace) -> int:
     setup_logging(cfg, args.verbose)
     db.connect(cfg.folders.db_path).close()   # create / migrate before serving
     searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
-    print(f"{searcher.clip_count} clip(s) loaded; serving on http://{host}:{port}", flush=True)
+    shown = "localhost" if host in ("127.0.0.1", "::1") else host
+    print(f"Video search running at http://{shown}:{port} \u2014 close this window to stop",
+          flush=True)
+    print(f"{searcher.clip_count} clip(s) loaded", flush=True)
     uvicorn.run(create_app(cfg, searcher=searcher, port=port), host=host, port=port,
                 log_level="info", access_log=False)
+    return 0
+
+
+def cmd_shortcut(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from . import shortcut
+
+    cfg = load_config(args.config)
+    if cfg.source is None:
+        raise ConfigError("no config file found; give one with --config")
+    project = Path(args.project).resolve() if args.project else Path(__file__).resolve().parents[2]
+    try:
+        written = shortcut.generate(
+            distro=args.distro, project=project, config=cfg.source.resolve(),
+            port=cfg.search.port, data_dir=cfg.folders.data,
+            out=Path(args.out) if args.out else None,
+            start_menu=args.start_menu, desktop=args.desktop)
+    except shortcut.ShortcutError as e:
+        raise ConfigError(str(e)) from None
+    for p in written:
+        print(f"wrote {p}")
     return 0
 
 
@@ -327,6 +352,14 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--port", type=int, help="port (default from config, 8700)")
     srv.add_argument("-v", "--verbose", action="store_true", help="debug output")
     srv.set_defaults(func=cmd_serve)
+
+    sho = sub.add_parser("shortcut", help="generate the Windows start shortcut (.bat)")
+    sho.add_argument("--out", metavar="DIR", help="folder for the .bat (default: the data folder)")
+    sho.add_argument("--start-menu", action="store_true", help="also write it to the Start Menu")
+    sho.add_argument("--desktop", action="store_true", help="also write it to the Desktop")
+    sho.add_argument("--distro", help="WSL distro name (default: $WSL_DISTRO_NAME)")
+    sho.add_argument("--project", metavar="DIR", help="project folder (default: this checkout)")
+    sho.set_defaults(func=cmd_shortcut)
     return p
 
 
