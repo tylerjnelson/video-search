@@ -74,7 +74,7 @@ def fused_text(transcript: str | None, ocr_text: str | None) -> str:
 # --------------------------------------------------------------------------- model
 
 class Embedder:
-    """Qwen3-VL-Embedding-2B (bf16, SDPA attention). One input at a time."""
+    """Qwen3-VL-Embedding-2B (SDPA attention; bf16 on GPU, fp32 on CPU). One input at a time."""
 
     def __init__(self, device: str = "cuda"):
         import torch
@@ -100,8 +100,9 @@ class Embedder:
 
         self.torch = torch
         self.device = device
+        dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
         self.net = _Net.from_pretrained(
-            MODEL, dtype=torch.bfloat16, attn_implementation="sdpa").to(device).eval()
+            MODEL, dtype=dtype, attn_implementation="sdpa").to(device).eval()
         self.processor = AutoProcessor.from_pretrained(MODEL, padding_side="right")
         self.revision = getattr(self.net.config, "_commit_hash", None)
 
@@ -154,8 +155,8 @@ class Embedder:
         return self._encode([{"type": "text", "text": text}], QUERY_INSTRUCTION)[0]
 
 
-def load_model() -> Embedder:
-    return Embedder()
+def load_model(device: str = "cuda") -> Embedder:
+    return Embedder(device)
 
 
 # --------------------------------------------------------------------------- per clip

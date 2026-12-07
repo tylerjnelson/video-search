@@ -130,5 +130,5 @@ class FakeEmbedder:
 def fake_embedder(monkeypatch):
     """Default stages get a fake embedding model; tests can inspect its calls."""
     fake = FakeEmbedder()
-    monkeypatch.setattr("videosearch.embed.load_model", lambda: fake)
+    monkeypatch.setattr("videosearch.embed.load_model", lambda device="cuda": fake)
     return fake

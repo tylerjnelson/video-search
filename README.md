@@ -28,9 +28,17 @@ Local semantic search over a video library. Videos are split into clips, and eac
 6. **embed**: one 2048-d vector per clip from its frames (2 per second, at most 32, long side at most 768 px) plus its speech and on-screen text (Qwen3-VL-Embedding-2B). Captions are not used, so embedding never waits for them. Vectors go to sqlite-vec and to an `embed.npy` sidecar (so the index can be rebuilt without the GPU). A keyword index (FTS5, word and trigram) over transcript, on-screen text, caption and file name is kept in step automatically. Files already in the library from before this stage are filled in with `videosearch embed [--limit N] [--until HH:MM]`; `videosearch status` shows how many are missing.
 7. **caption**: a short visual description of each clip (Qwen3-VL-2B-Instruct on 8 frames). Optional: `--skip-captions` makes a large import about twice as fast, and `videosearch caption [--limit N] [--until HH:MM]` adds the missing captions later to files already in the library. `videosearch status` shows how many are missing.
 
-Results go to SQLite (`data/library.db`) and per-video JSON sidecars and thumbnails (`data/sidecars/<sha256>/`). Finished files move to the library folder, exact duplicates are recorded, and failed files move to `<inbox>/_failed/` with a log. Search and the web UI come in the next steps.
+Results go to SQLite (`data/library.db`) and per-video JSON sidecars and thumbnails (`data/sidecars/<sha256>/`). Finished files move to the library folder, exact duplicates are recorded, and failed files move to `<inbox>/_failed/` with a log. The web UI comes in a later step.
 
 Stopping early: `--until 07:00` stops the run at that time (the next 07:00), and Ctrl-C asks it to stop (press it again to abort at once). Either way the run stops after the file it is working on: files that finished every stage move to the library, and the rest stay in the inbox and continue from where they were on the next run.
+
+## Search
+`videosearch search "query" [-n 20] [--lang xx] [--cpu] [--json]` prints the best-matching videos, one match per video, best first: rank, score, file name, matched time range, speech/on-screen-text language, and a one-line snippet (the matched transcript/OCR/caption text with the query terms in «guillemets», otherwise the clip's caption). `+N more` means other clips of the same video also matched; `dup xN` means exact copies of the file exist.
+
+- Two retrievers run together: vector similarity (the query is embedded with the query instruction and compared with all clip vectors held in RAM) and keyword search (FTS5 BM25 over transcript, on-screen text, caption and file name, word and trigram indexes). Their top 100 are merged with reciprocal rank fusion and grouped by video.
+- Keyword terms are OR-ed and ranked by BM25, so partial matches still show up; `"quoted text"` is matched as a phrase. Any text is safe to type: it never reaches FTS5 as syntax. Trigram search needs 3 or more characters, so one or two CJK characters are matched by the vector retriever only.
+- `--lang ja` keeps videos whose speech or on-screen text language is `ja`. Duplicate records are not listed; the original is shown instead.
+- The query embedder loads on the GPU by default; `--cpu` uses the CPU (slower, but does not need the GPU). `--json` prints every field, including per-retriever ranks and timings.
 
 ## Contributing / repo hygiene
 This is a public repo. Secrets and personal or machine-specific details are never committed.

@@ -1,0 +1,417 @@
+"""Hybrid search: vector kNN + FTS5 keyword search, merged with RRF, grouped by video.
+
+`Searcher` is meant to live as long as the service: it keeps every clip vector in RAM
+(float16) and loads the query embedder on first use, on the device the caller chooses.
+`unload()` frees the model (the matrix stays); `last_used` lets the service unload it
+after idle time.
+
+Retrievers (top `CANDIDATES` each, filters applied before truncation):
+  * vector:  query embedded with the query instruction, cosine via matrix product.
+  * keyword: FTS5 BM25 over `clips_fts` (unicode61) and, for tokens of 3+ characters,
+             `clips_fts_tri` (trigram, which is what finds CJK substrings). A clip's
+             keyword rank is the better of its two ranks, so a word-and-substring hit is
+             not counted twice against the vector retriever.
+
+The MATCH expression is built from quoted tokens only, so user text can never be FTS5
+syntax. Tokens are OR-ed: BM25 ranks clips matching more (and rarer) terms first, while
+a clip matching one term of a long query still shows up. A "quoted phrase" stays a phrase.
+
+Videos that are not `done`, and duplicate records (they point at an original that is
+shown instead, flagged as having duplicates), never appear.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import sqlite3
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from . import db, embed
+
+log = logging.getLogger(__name__)
+
+CANDIDATES = 100          # per retriever
+RRF_K = 60
+MORE_MATCHES = 10         # other clips of a video listed under its best clip
+SNIPPET_CHARS = 200
+SNIPPET_TOKENS = 24
+HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
+CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
+DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 1.0}
+
+
+# --------------------------------------------------------------------------- query text
+
+_PHRASE = re.compile(r'"([^"]*)"')
+# Function words that would otherwise match nearly every caption; only dropped from the
+# keyword query when other terms remain (the vector retriever still sees the full query).
+STOPWORDS = frozenset(
+    "a an the of to in on at by for with from and or is are was were be it its this that "
+    "as i you he she we they my your his her our their there here do does did".split())
+
+
+def query_terms(text: str) -> list[str]:
+    """Phrases (from "quoted" parts) and whitespace-separated words that contain a letter or digit.
+
+    Stop words are left out unless nothing else is left."""
+    terms = [p.strip() for p in _PHRASE.findall(text)]
+    rest = _PHRASE.sub(" ", text).replace('"', " ")
+    terms += rest.split()
+    terms = [t for t in terms if any(ch.isalnum() for ch in t)]
+    content = [t for t in terms if t.lower() not in STOPWORDS]
+    return content or terms
+
+
+def match_expression(terms: list[str], min_chars: int = 1) -> str | None:
+    """OR of quoted terms (`"` doubled), or None if nothing is left."""
+    quoted = ['"' + t.replace('"', '""') + '"' for t in terms if len(t) >= min_chars]
+    return " OR ".join(quoted) or None
+
+
+# --------------------------------------------------------------------------- results
+
+@dataclass
+class ClipHit:
+    clip_id: int
+    start: float
+    end: float
+    score: float
+    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram (1-based)
+
+
+@dataclass
+class VideoResult:
+    video_id: int
+    clip_id: int
+    file_name: str
+    path: str
+    sha256: str
+    start: float
+    end: float
+    caption: str | None
+    snippet: str | None             # keyword hit: FTS5 snippet with «terms»; else the start of the text
+    snippet_is_match: bool
+    thumbnail: str | None
+    speech_lang: str | None
+    text_lang: str | None
+    has_duplicates: bool
+    duplicates: list[dict]          # [{video_id, path}] of exact copies recorded for this video
+    score: float                    # RRF score of the best clip
+    ranks: dict[str, int | None]    # per-retriever rank of the best clip
+    more_matches: list[ClipHit] = field(default_factory=list)
+    more_total: int = 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class Row:
+    """A merged candidate before grouping."""
+    clip_id: int
+    score: float
+    ranks: dict[str, int | None]
+
+
+# --------------------------------------------------------------------------- searcher
+
+class Searcher:
+    """Hybrid searcher over one library database.
+
+    `db_source` is a path (a connection is opened per operation, so one Searcher can be
+    used from several threads) or an open connection (used as is, e.g. in tests).
+    """
+
+    def __init__(self, db_source: str | Path | sqlite3.Connection, sidecars: Path | None = None,
+                 device: str = "cuda", weights: dict[str, float] | None = None,
+                 reranker: Callable[[str, list[Row]], list[Row]] | None = None):
+        self._source = db_source
+        self.sidecars = Path(sidecars) if sidecars else None
+        self.device = device
+        self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
+        self.reranker = reranker      # hook: (query, merged rows) -> reordered rows; off by default
+        self.last_used: float | None = None   # time.time() of the last search
+        self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
+        self._embedder = None
+        self._model_lock = threading.Lock()
+        self._ids = np.zeros(0, dtype=np.int64)
+        self._matrix = np.zeros((0, embed.DIMS), dtype=np.float16)
+        self._langs: dict[int, tuple[str, str]] = {}   # clip id -> (speech, text), lower-case
+        self._masks: dict[str, np.ndarray] = {}
+        self.refresh()
+
+    # ---- connection
+
+    def _connect(self) -> tuple[sqlite3.Connection, bool]:
+        if isinstance(self._source, sqlite3.Connection):
+            return self._source, False
+        return db.connect(self._source), True
+
+    # ---- vectors
+
+    def refresh(self) -> int:
+        """(Re)load all clip vectors of searchable videos. Returns the number of clips."""
+        con, own = self._connect()
+        try:
+            ok = {r[0]: ((r[1] or "").lower(), (r[2] or "").lower()) for r in con.execute(
+                "SELECT c.id, v.speech_lang, v.text_lang FROM clips c JOIN videos v ON v.id=c.video_id "
+                "WHERE v.status='done' AND v.duplicate_of IS NULL")}
+            ids: list[int] = []
+            rows: list[np.ndarray] = []
+            for cid, blob in con.execute("SELECT clip_id, embedding FROM clip_vec"):
+                if cid in ok:
+                    ids.append(cid)
+                    rows.append(np.frombuffer(blob, dtype=np.float32).astype(np.float16))
+        finally:
+            if own:
+                con.close()
+        matrix = np.stack(rows) if rows else np.zeros((0, embed.DIMS), dtype=np.float16)
+        ids_arr = np.asarray(ids, dtype=np.int64)
+        self._ids, self._matrix, self._langs, self._masks = ids_arr, matrix, ok, {}
+        return len(ids)
+
+    @property
+    def clip_count(self) -> int:
+        return len(self._ids)
+
+    def _lang_mask(self, lang: str) -> np.ndarray:
+        lang = lang.lower()
+        mask = self._masks.get(lang)
+        if mask is None:
+            mask = np.fromiter((lang in self._langs[int(c)] for c in self._ids), dtype=bool,
+                               count=len(self._ids))
+            self._masks[lang] = mask
+        return mask
+
+    # ---- query embedder
+
+    @property
+    def loaded(self) -> bool:
+        return self._embedder is not None
+
+    def set_device(self, device: str) -> None:
+        """Switch the query embedder to another device (unloads it if the device changes)."""
+        if device != self.device:
+            self.unload()
+            self.device = device
+
+    def _query_vector(self, query: str) -> np.ndarray:
+        with self._model_lock:
+            if self._embedder is None:
+                t0 = time.perf_counter()
+                self._embedder = embed.load_model(self.device)
+                self.timings["load"] = time.perf_counter() - t0
+            return embed.unit(self._embedder.embed_query(query))
+
+    def unload(self) -> None:
+        """Free the query embedder (and its GPU memory); the vector matrix stays."""
+        with self._model_lock:
+            if self._embedder is None:
+                return
+            self._embedder = None
+        import gc
+
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+    def unload_if_idle(self, minutes: float) -> bool:
+        """Unload when the model has been unused for `minutes` (<= 0 means never)."""
+        if minutes > 0 and self.loaded and self.last_used is not None \
+                and time.time() - self.last_used >= minutes * 60:
+            self.unload()
+            return True
+        return False
+
+    # ---- retrievers
+
+    def _vector_ranking(self, query: str, lang: str | None) -> list[int]:
+        if not len(self._ids):
+            return []
+        q = self._query_vector(query)
+        if q.shape[0] != self._matrix.shape[1]:
+            raise RuntimeError("query vector size does not match the index")
+        scores = np.empty(len(self._ids), dtype=np.float32)
+        for i in range(0, len(self._ids), CHUNK):
+            scores[i:i + CHUNK] = self._matrix[i:i + CHUNK].astype(np.float32) @ q
+        if lang:
+            scores = np.where(self._lang_mask(lang), scores, -np.inf)
+        n = min(CANDIDATES, len(scores))
+        top = np.argpartition(-scores, n - 1)[:n]
+        top = top[np.argsort(-scores[top], kind="stable")]
+        return [int(self._ids[i]) for i in top if np.isfinite(scores[i])]
+
+    @staticmethod
+    def _fts_ranking(con: sqlite3.Connection, table: str, expr: str | None,
+                     lang: str | None) -> list[int]:
+        if not expr:
+            return []
+        sql = (f"SELECT {table}.rowid FROM {table} JOIN clips c ON c.id = {table}.rowid "
+               f"JOIN videos v ON v.id = c.video_id WHERE {table} MATCH ? "
+               "AND v.status='done' AND v.duplicate_of IS NULL")
+        args: list = [expr]
+        if lang:
+            sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
+            args += [lang.lower()] * 2
+        sql += f" ORDER BY bm25({table}) LIMIT ?"
+        args.append(CANDIDATES)
+        try:
+            return [r[0] for r in con.execute(sql, args)]
+        except sqlite3.OperationalError as e:  # should not happen: expressions are quoted
+            log.warning("keyword search failed for %r: %s", expr, e)
+            return []
+
+    # ---- merge
+
+    def _merge(self, vec: list[int], word: list[int], tri: list[int]) -> list[Row]:
+        rank_v = {c: i for i, c in enumerate(vec, 1)}
+        rank_w = {c: i for i, c in enumerate(word, 1)}
+        rank_t = {c: i for i, c in enumerate(tri, 1)}
+        best = {c: min(rank_w.get(c, 10**9), rank_t.get(c, 10**9)) for c in rank_w.keys() | rank_t.keys()}
+        order = sorted(best, key=lambda c: (best[c], rank_w.get(c, 10**9)))
+        rank_k = {c: i for i, c in enumerate(order, 1)}
+        rows = []
+        for c in rank_v.keys() | rank_k.keys():
+            score = sum(self.weights[name] / (RRF_K + r[c]) for name, r in
+                        (("vector", rank_v), ("keyword", rank_k)) if c in r)
+            rows.append(Row(c, score, {"vector": rank_v.get(c), "keyword": rank_k.get(c),
+                                       "word": rank_w.get(c), "trigram": rank_t.get(c)}))
+        rows.sort(key=lambda r: (-r.score, r.clip_id))
+        return rows
+
+    # ---- search
+
+    def search(self, query: str, limit: int = 20, lang: str | None = None) -> list[VideoResult]:
+        """Top `limit` videos for `query`, best clip first, optionally only for one language."""
+        self.last_used = time.time()
+        self.timings = {}
+        query = query.strip()
+        if not query or limit <= 0:
+            return []
+        t0 = time.perf_counter()
+        terms = query_terms(query)
+        word_expr = match_expression(terms)
+        tri_expr = match_expression(terms, min_chars=3)
+        lang = lang.strip() if lang and lang.strip() else None
+
+        t = time.perf_counter()
+        vec = self._vector_ranking(query, lang)
+        self.timings["vector"] = time.perf_counter() - t
+
+        con, own = self._connect()
+        try:
+            t = time.perf_counter()
+            word = self._fts_ranking(con, "clips_fts", word_expr, lang)
+            tri = self._fts_ranking(con, "clips_fts_tri", tri_expr, lang)
+            self.timings["keyword"] = time.perf_counter() - t
+
+            merged = self._merge(vec, word, tri)
+            if self.reranker:
+                merged = self.reranker(query, merged)
+            results = self._group(con, merged, limit, word_expr, tri_expr, set(word), set(tri))
+        finally:
+            if own:
+                con.close()
+        self.timings["total"] = time.perf_counter() - t0
+        self.last_used = time.time()
+        return results
+
+    # ---- grouping and details
+
+    def _group(self, con: sqlite3.Connection, merged: list[Row], limit: int, word_expr: str | None,
+               tri_expr: str | None, word_hits: set[int], tri_hits: set[int]) -> list[VideoResult]:
+        if not merged:
+            return []
+        info = self._clip_info(con, [r.clip_id for r in merged])
+        by_video: dict[int, list[Row]] = {}
+        for row in merged:                      # already best-first
+            if row.clip_id in info:
+                by_video.setdefault(info[row.clip_id]["video_id"], []).append(row)
+        top = list(by_video.items())[:limit]    # dicts keep first-seen (best clip) order
+        dups = self._duplicates(con, [vid for vid, _ in top])
+
+        results = []
+        for vid, rows in top:
+            best, rest = rows[0], rows[1:]
+            c = info[best.clip_id]
+            snippet, is_match = None, False
+            if best.clip_id in word_hits:
+                snippet = self._snippet(con, "clips_fts", word_expr, best.clip_id)
+            if snippet is None and best.clip_id in tri_hits:
+                snippet = self._snippet(con, "clips_fts_tri", tri_expr, best.clip_id)
+            if snippet is not None:
+                is_match = True
+            else:
+                snippet = _plain_snippet(c)
+            thumb = None
+            if c["thumb_path"]:
+                thumb = str(self.sidecars / c["sha256"] / c["thumb_path"]) if self.sidecars \
+                    else c["thumb_path"]
+            results.append(VideoResult(
+                video_id=vid, clip_id=best.clip_id, file_name=Path(c["path"]).name, path=c["path"],
+                sha256=c["sha256"], start=c["start_s"], end=c["end_s"], caption=c["caption"],
+                snippet=snippet, snippet_is_match=is_match, thumbnail=thumb,
+                speech_lang=c["speech_lang"], text_lang=c["text_lang"],
+                has_duplicates=bool(dups.get(vid)), duplicates=dups.get(vid, []),
+                score=best.score, ranks=best.ranks,
+                more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
+                                      r.score, r.ranks) for r in rest[:MORE_MATCHES]],
+                more_total=len(rest)))
+        return results
+
+    @staticmethod
+    def _clip_info(con: sqlite3.Connection, clip_ids: list[int]) -> dict[int, sqlite3.Row]:
+        out: dict[int, sqlite3.Row] = {}
+        for i in range(0, len(clip_ids), 500):
+            part = clip_ids[i:i + 500]
+            q = ",".join("?" * len(part))
+            for r in con.execute(
+                    "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.ocr_text, c.caption, "
+                    "c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
+                    f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
+                    "AND v.status='done' AND v.duplicate_of IS NULL", part):
+                out[r["id"]] = r
+        return out
+
+    @staticmethod
+    def _duplicates(con: sqlite3.Connection, video_ids: list[int]) -> dict[int, list[dict]]:
+        out: dict[int, list[dict]] = {}
+        if not video_ids:
+            return out
+        q = ",".join("?" * len(video_ids))
+        for r in con.execute(f"SELECT id, duplicate_of, path FROM videos WHERE duplicate_of IN ({q}) "
+                             "ORDER BY id", video_ids):
+            out.setdefault(r["duplicate_of"], []).append({"video_id": r["id"], "path": r["path"]})
+        return out
+
+    @staticmethod
+    def _snippet(con: sqlite3.Connection, table: str, expr: str | None, clip_id: int) -> str | None:
+        if not expr:
+            return None
+        try:
+            row = con.execute(
+                f"SELECT snippet({table}, -1, ?, ?, '…', ?) FROM {table} WHERE {table} MATCH ? "
+                "AND rowid = ?", (HL_OPEN, HL_CLOSE, SNIPPET_TOKENS, expr, clip_id)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return " ".join(row[0].split()) if row and row[0] else None
+
+
+def _plain_snippet(c: sqlite3.Row) -> str | None:
+    text = c["transcript"] or c["ocr_text"] or c["caption"] or ""
+    text = " ".join(text.split())
+    if len(text) > SNIPPET_CHARS:
+        text = text[:SNIPPET_CHARS].rstrip() + "…"
+    return text or None
