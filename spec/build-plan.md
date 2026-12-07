@@ -147,7 +147,7 @@ The real paths live in `config.toml`, which is git-ignored. `config.example.toml
 - **Captions can be deferred.** `--skip-captions` gets a large import indexed faster (roughly half the GPU time per clip); `videosearch caption` back-fills missing captions later. Captions are not embedded, so back-filling never forces a re-embed.
 - **Pause / resume:** stopping a run never leaves half-written state. Per-stage `done` markers let the next run continue where the last stopped.
 - **No live folder watching.** inotify does not see changes made from Windows on `/mnt/c`, so the inbox is scanned only when a run starts. The page can show a count of files waiting in the inbox, but it does not ingest them by itself.
-- **Partial copies are skipped.** A file is ready once its size and mtime have not changed for ~2 minutes.
+- **Partial copies are skipped.** A file is ready once its modified time is more than `stable_seconds` (~2 minutes) old. Measured: a Windows copy allocates the full file size at the start (so size can't show progress), keeps the modified time at "now" while writing, and sets the source's original time when it finishes. Finished copies are therefore ready at once, and downloads wait the 2 minutes. The file is re-checked after hashing, and skipped if it changed.
 - **Name collisions** in `library\` get a numeric suffix (`name (2).mp4`).
 - **Moves and renames in Explorer are tolerated.** The DB stores the sha256, and a "rescan library" action re-matches moved or renamed files by hash (quick check by size + mtime first).
 - The UI shows queue status, progress, last run and errors.
@@ -264,6 +264,14 @@ video-search/
 - Inbox scan with stable-file check, hashing, duplicate detection, probing, segmentation, Whisper (with language ID), OCR (with language ID and re-run), visual captions, JSON sidecars, and moving files to `library\` or `_failed\`.
 - Batch limits (count / time budget), resumable and idempotent, with a per-stage `done` marker.
 - **Exit criteria:** ~20 sample files (including a duplicate and a non-English one) dropped in the inbox produce correct clips, transcripts and languages with accurate timestamps, end up in `library\`, and a re-run does nothing.
+- **Progress:**
+  - [x] Package skeleton: config loading, SQLite schema with migrations, `videosearch init` / `status`, pytest suite.
+  - [x] Inbox scan, stable-file check, hashing, exact-duplicate detection, ffprobe stage, stage-major runner with per-stage markers (resume, retry of failed files, rename between runs), moves to `library\` / `_failed\` with a `.log`, `--limit`.
+  - [ ] Segmentation (whole file ≤ 60 s; scene detection for longer files).
+  - [ ] Whisper stage: transcript, language, hallucination guard.
+  - [ ] OCR stage: text language and per-script re-run.
+  - [ ] Frames and caption stage (`--skip-captions`, back-fill).
+  - [ ] `--until` time budget, clean stop on Ctrl-C, exit-criteria run.
 
 ### Phase 2: Embedding, index, service and web UI
 - Embed fused clips, then write SQLite, FTS5 (both tokenizers) and sqlite-vec.
