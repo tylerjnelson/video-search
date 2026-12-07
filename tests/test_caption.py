@@ -199,8 +199,8 @@ def test_rich_prompt_lists_inputs_and_sound_facts():
     assert "On-screen text: SALE 50%" in p
     assert "Sound facts:\n- fast, excited speech in Japanese\n- loud" in p        # facts, not prose
     assert p.index("Transcript") < p.index("On-screen") < p.index("Sound facts") < p.index("Rules")
-    for rule in ("2-3 sentences", "only what is visible", "summarising the transcript",
-                 "in English if it is in another language", "only as the sound facts say it",
+    for rule in ("2-3 sentences", "only what is visible", "one sentence that summarises what is said, in English",
+                 "quote it briefly", "only as the sound facts say it",
                  "say nothing about how it sounds or about the mood", "Do not name people, apps, games or brands",
                  "Never mention the transcript"):
         assert rule in p
@@ -284,3 +284,52 @@ def test_clean_caption_removes_loops_and_cut_off_sentences():
     many = " ".join(f"Thing number {w} sits there." for w in ("one", "two", "three", "four", "five", "six"))
     assert len(cap.clean_caption(many, "")[0].split(". ")) <= cap.MAX_SENTENCES
     assert cap.RICH_MAX_NEW_TOKENS == 160
+
+
+def test_clean_caption_rewrites_on_screen_text_instead_of_dropping():
+    from videosearch import caption as cap
+
+    out, _ = cap.clean_caption('A man waves. The on-screen text reads "SALE 50%".', "")
+    assert out == 'A man waves. A caption on screen reads "SALE 50%".'
+    out, _ = cap.clean_caption("A man waves with on-screen text above him.", "")
+    assert out == "A man waves with text on screen above him."
+    # a real leak still goes, even next to on-screen text
+    out, dropped = cap.clean_caption("A man waves. The on-screen text and audio notes agree.", "")
+    assert out == "A man waves." and len(dropped) == 1
+
+
+def test_clean_caption_keeps_supported_words_and_removes_unsupported_clauses():
+    from videosearch import caption as cap
+
+    notes = "fast, excited speech in English; loud"
+    # supported: excited -> energetic/animated, fast -> quick, loud -> shouting: kept untouched
+    text = "He speaks quickly and excitedly. His animated voice is loud. A crowd cheers."
+    assert cap.clean_caption(text, notes) == (text, [])
+    # unsupported pieces are cut out of the sentence, the rest stays
+    out, changed = cap.clean_caption("He speaks quickly and excitedly, with a surprised expression.", notes)
+    assert out == "He speaks quickly and excitedly." and len(changed) == 1
+    out, _ = cap.clean_caption("The man talks in a serious tone about the sale.", notes)
+    assert out == "The man talks about the sale."
+    out, _ = cap.clean_caption("The man talks, loud and angry.", "speech in English")
+    assert out == "The man talks."
+    out, _ = cap.clean_caption("The man talks and shouts.", "speech in English")      # no "loud"/"shouting" note
+    assert out == "The man talks."
+    out, _ = cap.clean_caption("The speaker is aggressive and fast.", "fast speech in English")
+    assert out == "The speaker is fast."
+
+
+def test_clean_caption_drops_sentences_that_are_only_mood():
+    from videosearch import caption as cap
+
+    out, dropped = cap.clean_caption("A man sits at a desk. The mood is tense and urgent. "
+                                     "The video has a humorous, playful tone.", "excited speech")
+    assert out == "A man sits at a desk." and len(dropped) == 2
+
+
+def test_clean_caption_speech_summaries_survive_mood_words():
+    from videosearch import caption as cap
+
+    out, _ = cap.clean_caption('A man says the sale is amazing. The man says "buy now" with a tense voice. '
+                               "The speaker discusses prices urgent and serious.", "speech in English")
+    assert out.startswith('A man says the sale is amazing. The man says "buy now".')
+    assert "urgent" not in out and "serious" not in out and "discusses prices" in out

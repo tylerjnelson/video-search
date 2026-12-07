@@ -43,13 +43,15 @@ RICH_INSTRUCTION = (
     "Rules:\n"
     "- Describe only what is visible in the frames: people, objects, setting, actions. Do not "
     "guess feelings, intentions or anything outside the frames.\n"
-    "- Say what is spoken by summarising the transcript (in English if it is in another "
-    "language). Add nothing that is not in it.\n"
+    "- When there is speech, write one sentence that summarises what is said, in English "
+    "(whatever the language of the transcript). Add nothing that is not in it.\n"
+    "- When there is meaningful on-screen text (a caption or message, not a handle or "
+    "watermark), quote it briefly.\n"
     "- Say how it sounds (speed, loudness, mood, energy) only as the sound facts say it. If "
     "there are no sound facts, say nothing about how it sounds or about the mood.\n"
     "- Do not name people, apps, games or brands unless the name is in the transcript or the "
     "on-screen text.\n"
-    "- Never mention the transcript, the on-screen text, the sound facts or these rules; "
+    "- Never mention the transcript, the sound facts or these rules; "
     "just describe the clip."
 )
 
@@ -83,25 +85,35 @@ def rich_prompt(transcript: str | None, language: str | None, ocr_text: str | No
     return "Known about this clip besides the frames:\n" + "\n".join(lines) + "\n\n" + RICH_INSTRUCTION
 
 
-# Sentences that talk about the inputs instead of the clip.
-_META = re.compile(
-    r"\b(transcripts?|audio notes?|sound facts?|on[- ]screen text|the (?:given |provided )?"
-    r"(?:frames|inputs?)|notes (?:indicate|suggest|say|state|mention))\b", re.IGNORECASE)
-# Claims about how a clip sounds or feels. The audio notes are the only source, so each is
-# dropped unless the notes carry the matching fact (None: never supported, the notes hold no mood).
-_CLAIMS = (
-    (re.compile(r"\b(excited|excitement|energetic|energy|lively|intense|animated)\b", re.I),
-     re.compile(r"excited|shouting|screaming")),
-    (re.compile(r"\b(loud|loudly|quiet|quietly|forceful|forcefully|shouting|shouts?|yelling)\b", re.I),
-     re.compile(r"loud|quiet|shouting|screaming")),
-    (re.compile(r"\b(fast[- ]paced|rapid|rapidly|quickly|quick|fast)\b", re.I),
-     re.compile(r"fast")),
-    (re.compile(r"\b(slow[- ]paced|slowly|slow)\b", re.I), re.compile(r"slow")),
-    (re.compile(r"\b(pace|speed|tempo)\b", re.I), re.compile(r"fast|slow")),
-    (re.compile(r"\b(mood|atmosphere|vibe|tone|tense|urgent|serious|light-?hearted|playful|comedic|"
-                r"humorous|surprised|concerned|worried|confused|frustrated|angry|annoyed)\b", re.I),
-     None),
+# Phrases that give away the inputs. Describing text that is visible on screen is fine and is
+# rewritten ("The on-screen text reads X" -> "A caption on screen reads X").
+_META = re.compile(r"\b(transcripts?|audio notes?|sound facts?|the notes|according to the)\b", re.I)
+_ONSCREEN = ((re.compile(r"(^|[.!?]\s+)The on[- ]screen text\b"), r"\1A caption on screen"),
+             (re.compile(r"\b(the) on[- ]screen text\b", re.I), r"\1 caption on screen"),
+             (re.compile(r"\bon[- ]screen text\b", re.I), "text on screen"))
+
+# Words that say how a clip sounds or feels, each with the note that supports it. A word whose
+# note is absent is unsupported; `None` means the notes never carry it (they hold no mood).
+_CLAIM_WORDS = (
+    (r"excited|excitedly|excitement|energetic|energetically|energy|animated|lively|enthusiastic|"
+     r"enthusiastically|enthusiasm", r"excited|shouting|screaming"),
+    (r"fast[- ]paced|fast|rapid|rapidly|quick|quickly", r"fast"),
+    (r"slow[- ]paced|slow|slowly", r"slow"),
+    (r"loud|loudly|shouting|shouts?|shouted|yelling|yells?|yelled", r"loud|shouting|screaming"),
+    (r"quiet|quietly|softly", r"quiet|whispering"),
+    (r"pace|speed|tempo", r"fast|slow"),
+    (r"mood|atmosphere|vibe|tone|tense|urgent|serious|seriously|aggressive|aggressively|angry|"
+     r"angrily|sad|sadly|surprised|surprise|concerned|worried|confused|frustrated|annoyed|"
+     r"humorous|humorously|comedic|playful|light-?hearted|forceful|forcefully|intense|intensely|"
+     r"emotional|passionate|upbeat|dramatic|funny", None),
 )
+_CLAIMS = tuple((re.compile(rf"\b({words})\b", re.I), re.compile(ok) if ok else None)
+                for words, ok in _CLAIM_WORDS)
+# "in a serious tone", "with a surprised expression": removable as a whole.
+_MANNER = re.compile(r"(?:,\s*)?\b(?:in|with)\s+(?:an?|the)\s+(?:[\w-]+\s+){0,3}?"
+                     r"(?:tone|manner|voice|expression|mood|atmosphere|way|style|look)\b", re.I)
+_SPEECH_SUMMARY = re.compile(r"\b(says?|said|saying|talks?|talking|speaks?|speaking|discuss\w*|"
+                             r"explains?|explaining|asks?|asking|tells?|telling|about)\b|\"", re.I)
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9&']*")
 MAX_SENTENCES = 4
 _ALLOWED_NAMES = frozenset({"I", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
@@ -118,35 +130,82 @@ def _unknown_names(sentence: str, known: str) -> list[str]:
     inputs: guessed names of people, apps, games and brands. Quoted text is left alone (it is
     on-screen text, or its translation)."""
     haystack = known.lower()
-    unquoted = re.sub(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d", " ", sentence)  # quotes: text or its translation
+    unquoted = re.sub(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d", " ", sentence)
     names = (w.removesuffix("'s") for w in _TOKEN.findall(unquoted)[1:] if w[0].isupper())
     return [w for w in names if w.lower() not in haystack and w not in _ALLOWED_NAMES]
 
 
+def _unsupported(sentence: str, notes: str) -> list[str]:
+    """Claim words in `sentence` that the audio notes do not support."""
+    return [m.group(0) for claim, ok in _CLAIMS for m in claim.finditer(sentence)
+            if not (ok and ok.search(notes))]
+
+
+def _tidy(sentence: str) -> str:
+    sentence = re.sub(r"\s+([,.;!?])", r"\1", re.sub(r"\s{2,}", " ", sentence)).strip(" ,;")
+    sentence = re.sub(r"^(?:and|but|while)\s+", "", sentence)
+    return sentence if sentence[-1:] in ".!?\"" else sentence + "."
+
+
+def _strip_claims(sentence: str, notes: str) -> str | None:
+    """`sentence` without its unsupported claim words, or None when nothing supported is left.
+
+    Removes whole manner phrases ("in a serious tone"), then words inside comma or "and" lists
+    (", loud", "and loud", "loud,"). A sentence that still holds a claim is dropped, unless it
+    summarises speech: there the bare words go (a quote or "says ..." stays)."""
+    for m in list(_MANNER.finditer(sentence))[::-1]:
+        if _unsupported(m.group(0), notes):
+            sentence = sentence[:m.start()] + sentence[m.end():]
+    for word in _unsupported(sentence, notes):
+        w = re.escape(word)
+        for pat in (rf",\s*(?:and\s+)?{w}\b", rf"\s+and\s+{w}\b", rf"\b{w}\s*,\s*", rf"\b{w}\s+and\s+"):
+            sentence, n = re.subn(pat, " ", sentence, count=1, flags=re.I)
+            if n:
+                break
+    if _unsupported(sentence, notes):
+        if not _SPEECH_SUMMARY.search(sentence):
+            return None
+        for word in _unsupported(sentence, notes):
+            sentence = re.sub(rf"\b{re.escape(word)}\b\s*,?", "", sentence, count=1, flags=re.I)
+    return _tidy(sentence) if len(_words(sentence)) >= 3 else None
+
+
 def clean_caption(text: str, notes: str | None, known_text: str = "") -> tuple[str, list[str]]:
-    """Post-check of a rich caption. Drops sentences that mention the inputs ("the audio notes
-    indicate ..."), state mood, loudness or pace that the audio notes do not support, or name
-    something (capitalised word inside the sentence) that is in none of `known_text` (transcript
-    and on-screen text) or the notes; also a sentence cut off by the token limit, repeats of an
-    earlier sentence (greedy decoding can loop) and anything past `MAX_SENTENCES`. Returns the
-    cleaned text and the dropped sentences. When nothing would be left, the text is returned as it
-    was (the dropped sentences are still reported)."""
-    notes = notes or ""
+    """Post-check of a rich caption.
+
+    * "The on-screen text reads ..." becomes "A caption on screen reads ...".
+    * A sentence that mentions the inputs (transcript, audio notes, sound facts) is dropped.
+    * Mood, energy, loudness and pace words that the audio notes do not support are removed
+      with their clause or list entry (see `_strip_claims`); a sentence with nothing supported
+      left is dropped.
+    * A sentence naming something (a capitalised word inside it, quoted text aside) that is in
+      none of `known_text` (transcript and on-screen text) or the notes is dropped.
+    * Also dropped: a sentence cut off by the token limit, repeats of an earlier sentence
+      (greedy decoding can loop) and anything past `MAX_SENTENCES`.
+
+    Returns the cleaned text and the sentences dropped or changed (as written). When nothing
+    would be left, the original text is returned."""
+    notes = (notes or "").lower()
     known = f"{known_text} {notes}"
+    for pat, repl in _ONSCREEN:
+        text = pat.sub(repl, text)
     sentences = [x for x in re.split(r"(?<=[.!?])\s+|(?<=[.!?][\"\u201d])\s+(?=[A-Z0-9])", text.strip()) if x]
     kept, dropped, seen = [], [], []
     for i, sent in enumerate(sentences):
         cut_off = i == len(sentences) - 1 and i > 0 and sent[-1] not in ".!?\"'"
-        words = _words(sent)
-        repeat = any(len(words & w) / max(len(words | w), 1) >= _SIMILAR for w in seen)
-        bad = (cut_off or repeat or _META.search(sent)
-               or any(claim.search(sent) and not (ok and ok.search(notes)) for claim, ok in _CLAIMS)
-               or _unknown_names(sent, known))
-        if bad or len(kept) >= MAX_SENTENCES:
+        if cut_off or _META.search(sent) or _unknown_names(sent, known):
             dropped.append(sent)
-        else:
-            kept.append(sent)
-            seen.append(words)
+            continue
+        fixed = _strip_claims(sent, notes)
+        words = _words(fixed or "")
+        repeat = any(len(words & w) / max(len(words | w), 1) >= _SIMILAR for w in seen)
+        if fixed is None or repeat or len(kept) >= MAX_SENTENCES:
+            dropped.append(sent)
+            continue
+        if fixed != sent:
+            dropped.append(sent)          # reported: the sentence was changed
+        kept.append(fixed)
+        seen.append(words)
     if not kept:
         return text.strip(), dropped
     return " ".join(kept), dropped
