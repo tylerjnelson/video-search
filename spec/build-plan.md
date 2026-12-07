@@ -35,6 +35,7 @@ A query should be able to match any of these:
 7. **Videos stay on the Windows drive; the index stays in WSL.** Files remain visible and playable in Explorer. SQLite is kept off `/mnt/c`, where it has locking and speed problems.
 8. **Detect language per video**, for both speech and on-screen text, and store it.
 9. **Write a short visual caption per clip at ingest** (Qwen3-VL-2B-Instruct). The caption feeds keyword search, the optional text-only reranker and the results page. It is not part of the embedding input by default, so captions can be skipped and back-filled without re-embedding. Phase 0: without captions a text-only reranker ranked the right clip first for 2 of 10 visual queries; with captions, 10 of 10.
+10. **Descriptive queries come first.** Most searches describe what happens in a video rather than quote what is said, so ranking is meaning-first: the vector retriever leads, and keyword search mainly serves exact strings (names, handles, quoted lines) and boosts clips that already fit. Tuning (Phase 3) is judged mainly on descriptive queries; candidates to strengthen them are the caption in the embedding input, a second visual-only vector, and the text reranker over captions. A first user test showed why speech still matters: a query about what people were excited about was answered by the transcript, not the visuals.
 
 ## 3. Target environment
 
