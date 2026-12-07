@@ -202,7 +202,7 @@ The real paths live in `config.toml`, which is git-ignored. `config.example.toml
 - **Files ≤ 60 s (most of the expected content): the whole file is one clip.** No scene detection.
 - Longer files:
   - Start from scene-detection shots.
-  - Merge adjacent shots shorter than 5 s.
+  - Merge adjacent shots shorter than 15 s (at 5 s a fast-edited 90 s sample gave 12 clips of 7–11 s; at 15 s, 5 clips of 17–21 s).
   - Split clips longer than 60 s at the transcript sentence boundary closest to the 30–45 s mark.
   - Add 1–2 s overlap at clip edges so speech isn't cut mid-sentence.
   - Static videos (few cuts) fall back to transcript-based splitting every ~30–45 s.
@@ -267,7 +267,7 @@ video-search/
 - **Progress:**
   - [x] Package skeleton: config loading, SQLite schema with migrations, `videosearch init` / `status`, pytest suite.
   - [x] Inbox scan, stable-file check, hashing, exact-duplicate detection, ffprobe stage, stage-major runner with per-stage markers (resume, retry of failed files, rename between runs), moves to `library\` / `_failed\` with a `.log`, `--limit`.
-  - [ ] Segmentation (whole file ≤ 60 s; scene detection for longer files).
+  - [x] Segmentation (whole file ≤ 60 s; PySceneDetect `AdaptiveDetector` on OpenCV for longer files, ~2.5 s per 100 s of video; `clips.json` + `clips` rows). Sentence-end splitting reads `transcript.json`, so the Whisper stage runs before segmentation. Redoing a stage resets the stages after it.
   - [ ] Whisper stage: transcript, language, hallucination guard.
   - [ ] OCR stage: text language and per-script re-run.
   - [ ] Frames and caption stage (`--skip-captions`, back-fill).

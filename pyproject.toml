@@ -11,6 +11,7 @@ dependencies = [
     "numpy",
     "qwen-vl-utils>=0.0.14",
     "rapidocr>=3.10.0",
+    "scenedetect>=0.7.4",
     "torch",
     "torchvision>=0.29.1",
     "transformers>=4.57",
@@ -28,6 +29,11 @@ module-name = "videosearch"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+# scenedetect asks for opencv-python; rapidocr already brings opencv-python-headless.
+# Both install the same cv2 module, so keep only the headless build.
+override-dependencies = ["opencv-python; sys_platform == 'never'"]
 
 [tool.uv.sources]
 # CUDA 12 build: CTranslate2 (faster-whisper) PyPI wheels only load CUDA 12 cuBLAS/cuDNN,

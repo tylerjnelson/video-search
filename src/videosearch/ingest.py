@@ -19,7 +19,7 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db
+from . import db, segment
 from .config import Config
 from .fsutil import move_unique, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -68,8 +68,44 @@ class ProbeStage(Stage):
         log.debug("probe %s: %s", video.path.name, as_dict(info))
 
 
+class SegmentStage(Stage):
+    """Split the video into clips; writes `clips.json` and the `clips` rows."""
+
+    name = "segment"
+    version = "1"
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        duration = con.execute("SELECT duration FROM videos WHERE id=?", (video.id,)).fetchone()[0]
+        cuts: list[float] = []
+        method = "whole"
+        if duration > segment.WHOLE_FILE_MAX:
+            method = "shots"
+            try:
+                cuts = segment.detect_shots(video.path)
+            except Exception as e:  # unreadable by OpenCV: split on time/transcript only
+                log.warning("shot detection failed for %s: %s", video.path.name, e)
+                method = "fixed"
+        sentences = segment.sentence_ends(video.sidecars / "transcript.json")
+        clips = segment.plan_clips(duration, cuts, sentences)
+
+        write_json(video.sidecars / "clips.json", {
+            "version": self.version,
+            "method": method,
+            "duration": duration,
+            "shot_cuts": [round(t, 3) for t in cuts],
+            "clips": [{"idx": i, "start": c.start, "end": c.end} for i, c in enumerate(clips)],
+        })
+        con.execute("DELETE FROM clips WHERE video_id=?", (video.id,))
+        con.executemany(
+            "INSERT INTO clips(video_id, idx, start_s, end_s) VALUES (?, ?, ?, ?)",
+            [(video.id, i, c.start, c.end) for i, c in enumerate(clips)],
+        )
+        log.debug("segment %s: %s, %d cut(s), %d clip(s)",
+                  video.path.name, method, len(cuts), len(clips))
+
+
 def default_stages() -> list[Stage]:
-    return [ProbeStage()]
+    return [ProbeStage(), SegmentStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -273,7 +309,9 @@ class Ingest:
                 if video is not None:
                     batch.append(video)
 
-            for stage in self.stages:
+            for pos, stage in enumerate(self.stages):
+                # Later stages build on this one's output, so redoing it redoes them.
+                later = [s.name for s in self.stages[pos + 1:]]
                 todo = [v for v in batch if not self._stage_done(v, stage)]
                 if not todo:
                     continue
@@ -289,6 +327,10 @@ class Ingest:
                                 "INSERT OR REPLACE INTO video_stages(video_id, stage, version) "
                                 "VALUES (?, ?, ?)",
                                 (video.id, stage.name, stage.version),
+                            )
+                            con.executemany(
+                                "DELETE FROM video_stages WHERE video_id=? AND stage=?",
+                                [(video.id, name) for name in later],
                             )
                             con.execute("COMMIT")
                         except Exception as e:
