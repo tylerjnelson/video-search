@@ -19,7 +19,7 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, segment, transcribe
+from . import db, ocr, segment, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -156,9 +156,41 @@ class SegmentStage(Stage):
                   video.path.name, method, len(cuts), len(clips))
 
 
+class OcrStage(Stage):
+    """On-screen text per clip and text language; writes `ocr.json`."""
+
+    name = "ocr"
+    version = "1"
+
+    def __init__(self, reader_factory=None):
+        self._factory = reader_factory
+        self.reader = None
+
+    def load(self) -> None:
+        self.reader = (self._factory or ocr.Reader)()
+
+    def unload(self) -> None:
+        self.reader = None
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        clips = [tuple(r) for r in con.execute(
+            "SELECT idx, start_s, end_s FROM clips WHERE video_id=? ORDER BY idx", (video.id,))]
+        result = ocr.ocr_video(self.reader, video.path, clips)
+        write_json(video.sidecars / "ocr.json", {"version": self.version, **result})
+        con.executemany(
+            "UPDATE clips SET ocr_text=? WHERE video_id=? AND idx=?",
+            [(text, video.id, int(idx)) for idx, text in result["clip_text"].items()],
+        )
+        con.execute("UPDATE videos SET text_lang=? WHERE id=?", (result["language"], video.id))
+        log.debug("ocr %s: %d frame(s), language %s %.2f, scripts %s", video.path.name,
+                  len(result["frames"]), result["language"], result["language_prob"],
+                  result["scripts"] or "-")
+
+
 def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
-    return [ProbeStage(), TranscribeStage(), SegmentStage()]
+    # OCR reads keyframes per clip, so it runs after segmentation.
+    return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:

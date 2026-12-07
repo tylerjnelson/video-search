@@ -42,8 +42,11 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def setup_logging(cfg: Config, verbose: bool) -> None:
+    # Debug output only from this package; libraries (HTTP clients, model loaders)
+    # stay at INFO.
     root = logging.getLogger()
-    root.setLevel(logging.DEBUG)
+    root.setLevel(logging.INFO)
+    logging.getLogger("videosearch").setLevel(logging.DEBUG)
     console = logging.StreamHandler()
     console.setLevel(logging.DEBUG if verbose else logging.INFO)
     console.setFormatter(logging.Formatter("%(message)s"))

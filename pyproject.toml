@@ -10,7 +10,7 @@ dependencies = [
     "lingua-language-detector>=2.2.0",
     "numpy",
     "qwen-vl-utils>=0.0.14",
-    "rapidocr>=3.10.0",
+    "rapidocr[rtl]>=3.10.0",
     "scenedetect>=0.7.4",
     "torch",
     "torchvision>=0.29.1",

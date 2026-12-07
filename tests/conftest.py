@@ -50,3 +50,28 @@ def fake_whisper(monkeypatch):
     fake = FakeWhisper()
     monkeypatch.setattr("videosearch.transcribe.load_model", lambda: fake)
     return fake
+
+
+class FakeReader:
+    """Stands in for the OCR reader so stage tests never load the OCR models."""
+
+    def __init__(self, texts=("When the meeting could have been an email",)):
+        self.texts = texts
+        self.calls = 0
+
+    def start_file(self):
+        pass
+
+    def read(self, img):
+        from videosearch.ocr import Line
+
+        self.calls += 1
+        return [Line(t, 0.99, [[0, 0], [10, 0], [10, 5], [0, 5]]) for t in self.texts]
+
+
+@pytest.fixture(autouse=True)
+def fake_reader(monkeypatch):
+    """Default stages get a fake OCR reader; tests can change its output."""
+    fake = FakeReader()
+    monkeypatch.setattr("videosearch.ocr.Reader", lambda: fake)
+    return fake
