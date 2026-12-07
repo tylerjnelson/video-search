@@ -1,6 +1,6 @@
 # Local Video Semantic Search — Build Plan
 
-_Status: planning only (nothing built yet)._
+_Status: Phase 0 (environment and feasibility) done; Phase 1 next. No app code yet._
 
 ## 1. Goal
 
@@ -43,7 +43,7 @@ A query should be able to match any of these:
 | GPU | NVIDIA, CUDA-capable, **16 GB VRAM budget**, bf16 support (Ampere or newer) |
 | RAM | 32 GB recommended |
 | OS | Windows 10/11 with WSL2 (Ubuntu) |
-| Players | Windows Media Player (primary), VLC (fallback, and for seeking to a time) |
+| Players | System default video player (primary), VLC (fallback, and for seeking to a time) |
 
 Laptop GPUs may slow down under sustained load. Plan for large ingestion runs to happen in batches or overnight.
 
@@ -90,7 +90,7 @@ Windows                                        WSL2 (Ubuntu)
                                                 ├─ ingest job queue (one job at a time)
 Browser → http://localhost:8700 ──────────────► ├─ search API + web UI + thumbnails
   search, ranked results, preview               ├─ streams video (HTTP range) for preview
-  "Open" / "Open at 0:12" / "Show in Explorer" ►└─ launches wmplayer.exe / vlc.exe / explorer.exe
+  "Open" / "Open at 0:12" / "Show in Explorer" ►└─ launches default player / vlc.exe / explorer.exe
 Start-menu shortcut (.bat) → starts service + opens browser
 Task Scheduler (optional, timed) → wsl.exe -- videosearch ingest
 ```
@@ -181,9 +181,10 @@ The real paths live in `config.toml`, which is git-ignored. `config.example.toml
 - Results are grouped by video ("+2 more matches in this video"). For short clips this is usually one match per file.
 - Hover or click plays an in-page preview from the matched time (browser-playable formats only: MP4/H.264, WebM).
 - Buttons per result:
-  - **Open:** opens the file in Windows Media Player.
-  - **Open at 0:12:** opens VLC at the matched time with `--start-time`. Windows Media Player has no documented command-line seek, so VLC is the fallback for this. For short clips, plain **Open** is usually enough.
+  - **Open:** opens the file in the system default video player (on current Windows, the Media Player app).
+  - **Open at 0:12:** opens VLC at the matched time with `--start-time`. The default player (Media Player) has no command-line seek, so VLC is the fallback for this. For short clips, plain **Open** is usually enough.
   - **Show in Explorer:** runs `explorer.exe /select,"<path>"`, which opens the library folder with the file highlighted.
+  - **How programs are launched:** through `powershell.exe Start-Process`, with the Windows path passed in an environment variable (`WSLENV`). Phase 0: calling `explorer.exe /select,` directly from WSL fails, because interop wraps the whole argument in quotes. Calling `vlc.exe` directly opens an extra console window. Passing the path through an environment variable keeps emoji, accents and curly quotes intact.
   - **Copy path**.
 - Optional: export the top results as an `.m3u` playlist.
 
@@ -249,6 +250,15 @@ video-search/
 - Check whether the video folders are synced by OneDrive (files-on-demand placeholders would trigger downloads or fail to read).
 - Estimate per-file ingest time to size batches for a large library.
 - **Exit criteria:** every model runs, the VRAM/latency table has measured numbers, no OOM at the chosen frame caps, and all three Windows launch actions work from WSL.
+- **Progress:**
+  - [x] Environment: uv-managed Python 3.12 venv, CUDA 12.6 PyTorch, FFmpeg 8 (CPU decode beats NVDEC for short clips).
+  - [x] Per-model measurements on a 10-clip sample set (mixed languages, 5–105 s): Whisper, OCR (RapidOCR chosen), lingua, Qwen3-VL-Embedding, reranker, captioner. Results are folded into §4, §6 and the Risks table.
+  - [x] Interleaved video + text embedding confirmed; frame cap set (32 frames, 768 px).
+  - [x] Query latency: GPU warm, CPU and cold load measured.
+  - [x] Windows interop: default player, VLC `--start-time` and `explorer.exe /select,` all work via `Start-Process` with Unicode file names; Media Player has no start-time option (VLC handles "Open at time").
+  - [x] OneDrive check: the video folders are not redirected into OneDrive; files are plain local files.
+  - [x] Per-file ingest estimate (35 s average clip): decode ~0.4 s, Whisper ~1.1 s, embedding ~1.5 s, caption ~2.5 s on GPU; OCR ~1.5 s on CPU in parallel. About 5.5 s per clip (~650/hour), ~3 s with captions deferred (~1,100/hour). Reading from the Windows drive adds ~0.1 s per clip, so no local copy is needed. To confirm on the first real batch.
+  - Skipped until Phase 4: Ovis-Omni-Embedding (sound events).
 
 ### Phase 1: Extraction pipeline
 - Inbox scan with stable-file check, hashing, duplicate detection, probing, segmentation, Whisper (with language ID), OCR (with language ID and re-run), visual captions, JSON sidecars, and moving files to `library\` or `_failed\`.
@@ -299,7 +309,7 @@ video-search/
 | GPU throttling → slow ingestion | Run overnight; resumable stages |
 | Reading videos from `/mnt/c` is slower than the Linux filesystem | Read sequentially; files are small; index lives on the Linux side |
 | WSL shuts down when idle, stopping the service | Shortcut restarts it; Task Scheduler starts WSL for timed ingest |
-| Windows Media Player can't seek to a time from the command line | VLC for "Open at time"; in-page preview seeks |
+| The default player (Media Player) can't seek to a time from the command line | VLC for "Open at time"; in-page preview seeks |
 | Browser can't play some codecs (MKV, AVI, some HEVC) | Media Player/VLC buttons; optional low-res preview transcode later |
 | Video folders synced by OneDrive | Check in Phase 0; disable "files on demand" for these folders or move them |
 | Files edited in `library\` while ingest runs | Ingest only touches the inbox; library changes picked up by rescan |
@@ -309,7 +319,7 @@ video-search/
 **Decided**
 - Inbox and library folders under the user's Videos folder, configurable.
 - Processing moves files from the inbox into the library folder.
-- Player: Windows Media Player, with VLC as fallback.
+- Player: system default video player, with VLC as fallback.
 - Library is large; the initial import runs in batches.
 - Language is detected per video for speech and on-screen text.
 - Exact duplicates are flagged in the web UI, never deleted automatically.

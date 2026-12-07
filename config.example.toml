@@ -7,7 +7,7 @@ data    = "./data"
 
 [ingest]
 stable_seconds = 120        # file must be unchanged this long before ingest
-default_limit  = 500        # files per run; 0 = no limit
+default_limit  = 500        # files per run (roughly 45-90 min on a 16 GB GPU); 0 = no limit
 
 [search]
 host = "127.0.0.1"
@@ -15,5 +15,7 @@ port = 8700
 idle_unload_minutes = 15    # 0 = keep model loaded
 
 [players]
-media_player = "/mnt/c/Program Files/Windows Media Player/wmplayer.exe"
-vlc          = "/mnt/c/Program Files/VideoLAN/VLC/vlc.exe"
+# "default" opens files with the Windows default app for their type;
+# or give the full path to a player executable.
+media_player = "default"
+vlc          = "/mnt/c/Program Files/VideoLAN/VLC/vlc.exe"   # used for "Open at time"
