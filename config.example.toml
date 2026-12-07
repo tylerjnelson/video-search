@@ -19,6 +19,10 @@ idle_unload_minutes = 15    # 0 = keep model loaded
 min_similarity    = 0.30
 similarity_margin = 0.12
 keyword_weight    = 0.5     # RRF weight of keyword hits against vector hits (1.0)
+# When the keyword retriever (exact words) takes part in a search:
+#   "quoted" = only when the query has a "quoted phrase"; otherwise meaning (vector) only
+#   "always" = every query, with the term-coverage gate; "never" = vector only
+keyword_mode      = "quoted"
 
 [players]
 # "default" opens files with the Windows default app for their type;

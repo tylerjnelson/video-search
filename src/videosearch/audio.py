@@ -40,6 +40,8 @@ import unicodedata
 
 import numpy as np
 
+from .fsutil import read_json
+
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
@@ -390,3 +392,11 @@ def analyse_clip(tagger, samples: np.ndarray | None, transcript: dict, speech_la
         "tags": tags,
         "notes": build_notes(language, speech, label, energetic, tags),
     }
+
+
+def load_notes(sidecar_dir) -> dict[int, str]:
+    """Audio notes per clip index from `<sidecar_dir>/audio.json` ({} when the file is missing)."""
+    path = sidecar_dir / "audio.json"
+    if not path.exists():
+        return {}
+    return {int(i): c.get("notes") or "" for i, c in read_json(path).get("clips", {}).items()}

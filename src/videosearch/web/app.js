@@ -413,7 +413,7 @@
 
   // ------------------------------------------------------------------ ingest panel
 
-  var state = { running: false, external: false, missing: null };
+  var state = { running: false, external: false, outOfDate: null };
 
   function statsList(rows) {
     var dl = h("dl", { class: "stats" });
@@ -422,7 +422,7 @@
   }
 
   function renderStatus(s) {
-    var ib = s.inbox, lib = s.library, miss = s.missing;
+    var ib = s.inbox, lib = s.library, old = s.out_of_date;
     var inbox = $("inbox-stats"), libEl = $("library-stats");
     clear(inbox); clear(libEl);
     inbox.appendChild(statsList([
@@ -430,19 +430,23 @@
     libEl.appendChild(statsList([
       ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
       ["Clips", lib.clips], ["Searchable clips", lib.searchable_clips],
-      ["Missing embeddings", miss.embeddings.videos + " videos, " + miss.embeddings.clips + " clips"],
-      ["Missing captions", miss.captions.videos + " videos"],
+      ["Out of date: audio", old.audio.videos + " videos"],
+      ["Out of date: captions", old.caption.videos + " videos"],
+      ["Out of date: embeddings", old.embed.videos + " videos, " + old.embed.clips + " clips"],
       ["Query model", (s.model.loaded ? "loaded" : "not loaded") + " (" + s.model.device + ")"]]));
-    state.missing = miss;
+    state.outOfDate = old;
     state.external = !!(s.job && s.job.external);
-    $("btn-backfill-embed").textContent = "Back-fill embeddings (" + miss.embeddings.videos + ")";
-    $("btn-backfill-caption").textContent = "Back-fill captions (" + miss.captions.videos + ")";
+    $("btn-upgrade").textContent = "Upgrade library (" + old.videos + " out of date)";
+    $("btn-backfill-audio").textContent = "Back-fill audio (" + old.audio.videos + ")";
+    $("btn-backfill-caption").textContent = "Back-fill captions (" + old.caption.videos + ")";
+    $("btn-backfill-embed").textContent = "Back-fill embeddings (" + old.embed.videos + ")";
     updateControls();
   }
 
   function updateControls() {
     var busy = state.running || state.external;
-    ["btn-ingest", "btn-backfill-embed", "btn-backfill-caption"].forEach(function (id) { $(id).disabled = busy; });
+    ["btn-ingest", "btn-upgrade", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
+      .forEach(function (id) { $(id).disabled = busy; });
     $("job-badge").hidden = !busy;
     $("job-badge").textContent = state.running ? "running" : "busy";
   }
@@ -616,11 +620,10 @@
 
     $("ingest-form").addEventListener("submit", function (ev) {
       ev.preventDefault();
-      var o = jobOptions();
-      if ($("opt-skip").checked) o.skip_captions = true;
-      startJob("/api/ingest", o);
+      startJob("/api/ingest", jobOptions());
     });
-    ["btn-backfill-embed", "btn-backfill-caption"].forEach(function (id) {
+    $("btn-upgrade").addEventListener("click", function () { startJob("/api/upgrade", jobOptions()); });
+    ["btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"].forEach(function (id) {
       $(id).addEventListener("click", function () {
         var o = jobOptions();
         o.stage = $(id).getAttribute("data-stage");

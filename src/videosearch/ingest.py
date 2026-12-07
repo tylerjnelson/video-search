@@ -6,10 +6,10 @@ recorded in `video_stages`, so an interrupted run resumes where it stopped.
 Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
-Optional stages (captions) can be skipped at ingest and back-filled later on
-files already in the library (`Ingest.backfill`). They are not part of
-`pipeline_version`, since nothing downstream depends on them. Embedding is
-required but can also be back-filled, for files ingested before it existed.
+Every stage is required and part of `pipeline_version`. The stages that were added or
+changed after files were ingested (audio, caption, embed) can be back-filled on files
+already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
+in order.
 
 A run can be stopped early by a time limit or a stop request (first Ctrl-C).
 The check happens before each file at each stage, so a stop always comes at
@@ -71,10 +71,7 @@ class Stage:
 
     name: str = ""
     version: str = "1"
-    optional: bool = False  # can be skipped at ingest and back-filled later
-    backfillable: bool = False  # required stages that can still be back-filled (embed, audio)
-    # False: not part of `pipeline_version` (nothing downstream depends on the output)
-    in_version: bool = True
+    backfillable: bool = False  # can be redone on files already in the library (audio, caption, embed)
     # Stages whose output this one builds on; redoing any of them redoes this stage.
     # None means every earlier stage.
     needs: tuple[str, ...] | None = None
@@ -240,67 +237,16 @@ class ThumbStage(Stage):
         log.debug("thumbs %s: %d", video.path.name, len(rows))
 
 
-class EmbedStage(Stage):
-    """One vector per clip from its frames, transcript and OCR text.
-
-    Writes `embed.npy` (float16, one row per clip index) and `embed.json`, and the
-    `clip_vec` rows. Does not use captions. The version includes a hash of the
-    model and preprocessing settings, so changing them re-embeds on back-fill.
-    """
-
-    name = "embed"
-    version = f"1-{embed.settings_hash()}"
-    backfillable = True
-    needs = ("probe", "transcribe", "segment", "ocr")
-
-    def __init__(self, model_factory=None):
-        self._factory = model_factory
-        self.model = None
-
-    def load(self) -> None:
-        self.model = (self._factory or embed.load_model)()
-
-    def unload(self) -> None:
-        self.model = None
-        _free_gpu()
-
-    def run(self, con: sqlite3.Connection, video: Video) -> None:
-        fps = con.execute("SELECT fps FROM videos WHERE id=?", (video.id,)).fetchone()[0]
-        rows = con.execute(
-            "SELECT id, idx, start_s, end_s, transcript, ocr_text FROM clips "
-            "WHERE video_id=? ORDER BY idx", (video.id,)).fetchall()
-        vectors, info = [], {}
-        for r in rows:
-            vec, n, shortened = embed.embed_clip(
-                self.model, video.path, r["start_s"], r["end_s"], fps,
-                embed.fused_text(r["transcript"], r["ocr_text"]))
-            vectors.append(vec)
-            info[str(r["idx"])] = {"frames": n, "text_shortened": shortened}
-        arr = np.stack(vectors).astype(np.float16)
-        # Store what the sidecar holds, so a rebuild from it gives identical results.
-        embed.store_vectors(con, [r["id"] for r in rows], arr.astype(np.float32))
-        np.save(video.sidecars / "embed.npy", arr)
-        revision = getattr(self.model, "revision", None)
-        write_json(video.sidecars / "embed.json", {
-            "version": self.version, "model": embed.MODEL, "revision": revision,
-            "dims": embed.DIMS, "settings": embed.settings(), "clips": info,
-        })
-        embed.save_meta(con, revision)
-        log.debug("embed %s: %d clip(s)", video.path.name, len(rows))
-
-
 class AudioStage(Stage):
     """Audio notes per clip (language, speech rate, loudness, sound tags); writes `audio.json`.
 
-    Cheap and nothing depends on it yet: it is not part of `pipeline_version`, and no other
-    stage lists it in `needs`, so redoing it never redoes embeddings or captions. Back-fill
-    with `videosearch audio`.
+    The notes are part of the embedding text, so redoing this stage redoes `embed` (not
+    captions). Back-fill with `videosearch audio`.
     """
 
     name = "audio"
     version = "3"  # 3: singing vs speech, no rate for short speech, higher threshold for rare tags
     backfillable = True
-    in_version = False
     needs = ("probe", "transcribe", "segment")
 
     def __init__(self, tagger_factory=None):
@@ -337,12 +283,16 @@ class AudioStage(Stage):
 
 
 class CaptionStage(Stage):
-    """Visual caption per clip; writes `captions.json` and `clips.caption`."""
+    """Visual caption per clip; writes `captions.json` and `clips.caption`.
+
+    The caption comes from the frames alone (`caption.PROMPT`, cleaned by `clean_visual`) and
+    is part of the embedding text, so redoing this stage redoes `embed`.
+    """
 
     name = "caption"
-    version = "1"
-    optional = True
-    needs = ("segment",)  # no other stage uses captions, so they never trigger a re-embed
+    version = "2"  # 2: visual prompt (people, actions, setting, footage type, quoted on-screen text)
+    backfillable = True
+    needs = ("segment",)  # frames only: no transcript, on-screen text or audio notes
 
     def __init__(self, model_factory=None):
         self._factory = model_factory
@@ -356,14 +306,16 @@ class CaptionStage(Stage):
         _free_gpu()
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
-        captions = {
-            str(idx): caption.caption_clip(self.model, video.path, start, end)
-            for idx, start, end in _clips(con, video.id)
-        }
+        captions, raw = {}, {}
+        for idx, start, end in _clips(con, video.id):
+            text = caption.caption_clip(self.model, video.path, start, end)
+            captions[str(idx)] = caption.clean_visual(text)
+            if captions[str(idx)] != text.strip():
+                raw[str(idx)] = text
         write_json(video.sidecars / "captions.json", {
             "version": self.version, "model": caption.MODEL, "frames": caption.FRAMES,
-            "frame_max_side": caption.FRAME_MAX_SIDE, "prompt": caption.PROMPT,
-            "clips": captions,
+            "frame_max_side": caption.FRAME_MAX_SIDE, "max_new_tokens": caption.MAX_NEW_TOKENS,
+            "prompt": caption.PROMPT, "clips": captions, "uncleaned": raw,
         })
         con.executemany(
             "UPDATE clips SET caption=? WHERE video_id=? AND idx=?",
@@ -372,15 +324,69 @@ class CaptionStage(Stage):
         log.debug("caption %s: %d clip(s)", video.path.name, len(captions))
 
 
+class EmbedStage(Stage):
+    """One vector per clip from its frames plus the clip's text (`embed.clip_text`).
+
+    The text is the visual caption, the audio notes, the speech (with its language) and
+    the on-screen text. Writes `embed.npy` (float16, one row per clip index) and
+    `embed.json`, and the `clip_vec` rows. The version includes a hash of the model,
+    preprocessing and text-format settings, so changing them re-embeds on back-fill.
+    """
+
+    name = "embed"
+    version = f"2-{embed.settings_hash()}"
+    backfillable = True
+    needs = ("probe", "transcribe", "segment", "ocr", "audio", "caption")
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def load(self) -> None:
+        self.model = (self._factory or embed.load_model)()
+
+    def unload(self) -> None:
+        self.model = None
+        _free_gpu()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        row = con.execute("SELECT fps, speech_lang FROM videos WHERE id=?", (video.id,)).fetchone()
+        language = audio.language_name(row["speech_lang"])
+        notes = audio.load_notes(video.sidecars)
+        rows = con.execute(
+            "SELECT id, idx, start_s, end_s, transcript, ocr_text, caption FROM clips "
+            "WHERE video_id=? ORDER BY idx", (video.id,)).fetchall()
+        vectors, info = [], {}
+        for r in rows:
+            vec, n, shortened = embed.embed_clip(
+                self.model, video.path, r["start_s"], r["end_s"], row["fps"],
+                embed.clip_text(r["caption"], notes.get(r["idx"]), r["transcript"], language,
+                                r["ocr_text"]))
+            vectors.append(vec)
+            info[str(r["idx"])] = {"frames": n, "text_shortened": shortened}
+        arr = np.stack(vectors).astype(np.float16)
+        # Store what the sidecar holds, so a rebuild from it gives identical results.
+        embed.store_vectors(con, [r["id"] for r in rows], arr.astype(np.float32))
+        np.save(video.sidecars / "embed.npy", arr)
+        revision = getattr(self.model, "revision", None)
+        write_json(video.sidecars / "embed.json", {
+            "version": self.version, "model": embed.MODEL, "revision": revision,
+            "dims": embed.DIMS, "settings": embed.settings(), "clips": info,
+        })
+        embed.save_meta(con, revision)
+        log.debug("embed %s: %d clip(s)", video.path.name, len(rows))
+
+
 def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
-    # OCR, thumbnails, embeddings and captions work per clip, so they run after segmentation.
+    # OCR, thumbnails, audio notes, captions and embeddings work per clip, so they run after
+    # segmentation. The embedding text holds the caption and the audio notes, so it comes last.
     return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage(), ThumbStage(),
-            AudioStage(), EmbedStage(), CaptionStage()]
+            AudioStage(), CaptionStage(), EmbedStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
-    spec = ";".join(f"{s.name}={s.version}" for s in stages if s.in_version and not s.optional)
+    spec = ";".join(f"{s.name}={s.version}" for s in stages)
     return hashlib.sha256(spec.encode()).hexdigest()[:12]
 
 
@@ -437,6 +443,50 @@ class BackfillResult:
         return {k: v for k, v in self.__dict__.items() if k not in ("job_id", "failures")}
 
 
+@dataclass
+class UpgradeResult:
+    job_id: int
+    done: int = 0             # videos whose out-of-date stages are all current now
+    failed: int = 0           # videos where a stage failed
+    missing: int = 0
+    left_for_next_run: int = 0
+    stopped: str | None = None
+    stages: dict[str, int] = field(default_factory=dict)   # stage -> videos it ran for
+    failures: list[str] = field(default_factory=list)
+
+    def counts(self) -> dict:
+        out = {k: v for k, v in self.__dict__.items() if k not in ("job_id", "failures", "stages")}
+        out.update({f"{name}_done": n for name, n in self.stages.items()})
+        return out
+
+
+def _pending_rows(con: sqlite3.Connection, stage: Stage) -> list[sqlite3.Row]:
+    """Library videos (done, not duplicates) that lack `stage` at its current version."""
+    return con.execute(
+        "SELECT v.id, v.path, v.sha256 FROM videos v "
+        "LEFT JOIN video_stages s ON s.video_id=v.id AND s.stage=? AND s.version=? "
+        "WHERE v.status='done' AND v.duplicate_of IS NULL AND s.video_id IS NULL "
+        "ORDER BY v.id",
+        (stage.name, stage.version),
+    ).fetchall()
+
+
+def out_of_date(con: sqlite3.Connection, stages: list[Stage] | None = None) -> dict[str, list[int]]:
+    """Library video ids per back-fillable stage that need it run (missing or an old version).
+
+    A stage also counts a video whose back-fillable inputs are out of date, since redoing
+    those redoes it (a video with an old caption needs `embed` too). Keys are in stage order."""
+    out: dict[str, list[int]] = {}
+    for stage in stages if stages is not None else default_stages():
+        if not stage.backfillable:
+            continue
+        ids = {r["id"] for r in _pending_rows(con, stage)}
+        for dep in (out.keys() if stage.needs is None else stage.needs):
+            ids |= set(out.get(dep, ()))
+        out[stage.name] = sorted(ids)
+    return out
+
+
 # --------------------------------------------------------------------------- runner
 
 def _utc_now() -> str:
@@ -445,12 +495,11 @@ def _utc_now() -> str:
 
 class Ingest:
     def __init__(self, cfg: Config, con: sqlite3.Connection, stages: list[Stage] | None = None,
-                 skip_optional: bool = False, stop: StopSignal | None = None,
+                 stop: StopSignal | None = None,
                  progress: Callable[[dict], None] | None = None):
         self.cfg = cfg
         self.con = con
         self.stages = default_stages() if stages is None else stages
-        self.skip_optional = skip_optional  # e.g. --skip-captions
         self.stop = stop or StopSignal()
         self.progress = progress  # called with {stage, done, total, file} as the run advances
         self.version = pipeline_version(self.stages)
@@ -674,8 +723,7 @@ class Ingest:
                     batch.append(video)
             self._report("register", len(ready), len(ready))
 
-            active = [s for s in self.stages if not (s.optional and self.skip_optional)]
-            for stage in active:
+            for stage in self.stages:
                 if self._stopping(result):
                     break
                 todo = [v for v in batch if not self._stage_done(v, stage)]
@@ -700,7 +748,7 @@ class Ingest:
                     stage.unload()
 
             for video in batch:
-                if not all(self._stage_done(video, s) for s in active):  # stopped part-way
+                if not all(self._stage_done(video, s) for s in self.stages):  # stopped part-way
                     result.unfinished += 1
                     log.info("unfinished %s: stays in the inbox", video.path.name)
                     continue
@@ -730,26 +778,78 @@ class Ingest:
 
     def pending(self, stage: Stage) -> list[Video]:
         """Library videos (done, not duplicates) that lack `stage` at its current version."""
-        rows = self.con.execute(
-            "SELECT v.id, v.path, v.sha256 FROM videos v "
-            "LEFT JOIN video_stages s ON s.video_id=v.id AND s.stage=? AND s.version=? "
-            "WHERE v.status='done' AND v.duplicate_of IS NULL AND s.video_id IS NULL "
-            "ORDER BY v.id",
-            (stage.name, stage.version),
-        ).fetchall()
         return [Video(r["id"], Path(r["path"]), r["sha256"], self._sidecars(r["sha256"]))
-                for r in rows]
+                for r in _pending_rows(self.con, stage)]
+
+    def _stamp_version(self, video: Video) -> None:
+        """Record the pipeline version on a video whose stages are all current."""
+        if all(self._stage_done(video, s) for s in self.stages):
+            self.con.execute("UPDATE videos SET pipeline_version=? WHERE id=?",
+                             (self.version, video.id))
+
+    def _run_backfill(self, stage: Stage, todo: list[Video], result: BackfillResult | UpgradeResult,
+                      failed_ids: set[int]) -> int:
+        """Run `stage` over library files that are present (a missing file is counted once in
+        `result.missing`). A failure is logged and the file is tried again next time. Returns
+        the number of files the stage ran for."""
+        present = []
+        for video in todo:
+            if video.path.exists():
+                present.append(video)
+            else:
+                log.warning("%s: missing from the library: %s", stage.name, video.path)
+                if video.id not in failed_ids:
+                    failed_ids.add(video.id)
+                    result.missing += 1
+        if present and self._stopping(result):
+            result.left_for_next_run += len(present)
+            return 0
+        ran = 0
+        if present:
+            log.info("stage %s: %d file(s)", stage.name, len(present))
+            self._report(stage.name, 0, len(present))
+            stage.load()
+            try:
+                for i, video in enumerate(present):
+                    if self._stopping(result):
+                        result.left_for_next_run += len(present) - i
+                        break
+                    self._report(stage.name, i, len(present), video.path.name)
+                    err = self._run_stage(stage, video)
+                    if err is None:
+                        ran += 1
+                        self._stamp_version(video)
+                        continue
+                    log.error("%s failed for %s: %s: %s", stage.name, video.path.name,
+                              type(err).__name__, err)
+                    log.debug("".join(traceback.format_exception(err)).rstrip())
+                    result.failed += 1
+                    result.failures.append(video.path.name)
+                    failed_ids.add(video.id)
+                self._report(stage.name, len(present), len(present))
+            finally:
+                stage.unload()
+        return ran
+
+    def _finish_job(self, job_id: int, result, status: str, error: str | None) -> None:
+        if self.con.in_transaction:
+            self.con.execute("ROLLBACK")
+        self.con.execute(
+            "UPDATE jobs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), status=?, "
+            "counts=?, error=? WHERE id=?",
+            (status, json.dumps(result.counts()), error, job_id),
+        )
 
     def backfill(self, stage_name: str, limit: int | None = None) -> BackfillResult:
-        """Run a skipped optional stage (or embedding) on files already in the library.
+        """Run a stage again on library files that lack it at its current version (never run,
+        or an older version).
 
         Files stay where they are; a failure is logged and the file is tried
         again on the next back-fill.
         """
         stage = next(s for s in self.stages if s.name == stage_name)
-        if not (stage.optional or stage.backfillable):
+        if not stage.backfillable:
             raise ValueError(f"stage {stage_name} cannot be back-filled")
-        con = self.con
         job_id = self._start_job(stage_name, limit)
         result = BackfillResult(job_id)
         status, error = "failed", None
@@ -758,47 +858,52 @@ class Ingest:
             if limit:
                 result.left_for_next_run = max(0, len(todo) - limit)
                 todo = todo[:limit]
-            present = []
-            for video in todo:
-                if video.path.exists():
-                    present.append(video)
-                else:
-                    log.warning("%s: missing from the library: %s", stage_name, video.path)
-                    result.missing += 1
-            if present and self._stopping(result):
-                result.left_for_next_run += len(present)
-            elif present:
-                log.info("stage %s: %d file(s)", stage.name, len(present))
-                self._report(stage.name, 0, len(present))
-                stage.load()
-                try:
-                    for i, video in enumerate(present):
-                        if self._stopping(result):
-                            result.left_for_next_run += len(present) - i
-                            break
-                        self._report(stage.name, i, len(present), video.path.name)
-                        err = self._run_stage(stage, video)
-                        if err is None:
-                            result.done += 1
-                            continue
-                        log.error("%s failed for %s: %s: %s", stage_name, video.path.name,
-                                  type(err).__name__, err)
-                        log.debug("".join(traceback.format_exception(err)).rstrip())
-                        result.failed += 1
-                        result.failures.append(video.path.name)
-                    self._report(stage.name, len(present), len(present))
-                finally:
-                    stage.unload()
+            result.done = self._run_backfill(stage, todo, result, set())
             status = "stopped" if result.stopped else "done"
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
             raise
         finally:
-            if con.in_transaction:
-                con.execute("ROLLBACK")
-            con.execute(
-                "UPDATE jobs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), status=?, "
-                "counts=?, error=? WHERE id=?",
-                (status, json.dumps(result.counts()), error, job_id),
-            )
+            self._finish_job(job_id, result, status, error)
+        return result
+
+    def upgrade(self, limit: int | None = None) -> UpgradeResult:
+        """Bring library files up to date: run every out-of-date back-fillable stage, in
+        pipeline order (audio, caption, embed), on the first `limit` out-of-date files.
+
+        Each model loads once per stage. A file where a stage failed skips its later stages
+        (they would build on stale output) and is tried again on the next upgrade."""
+        job_id = self._start_job("upgrade", limit)
+        result = UpgradeResult(job_id)
+        status, error = "failed", None
+        try:
+            stale = out_of_date(self.con, self.stages)
+            ids = sorted(set().union(*stale.values())) if stale else []
+            overflow = 0
+            if limit:
+                overflow = max(0, len(ids) - limit)
+                ids = ids[:limit]
+            chosen = set(ids)
+            failed_ids: set[int] = set()
+            for stage in self.stages:
+                if stage.name not in stale or self._stopping(result):
+                    continue
+                # Re-read: redoing an earlier stage resets the markers of the stages that need it.
+                todo = [v for v in self.pending(stage) if v.id in chosen and v.id not in failed_ids]
+                if not todo:
+                    continue
+                result.stages[stage.name] = self._run_backfill(stage, todo, result, failed_ids)
+            still = set()   # files where something is still out of date
+            for stage in self.stages:
+                if stage.name in stale:
+                    still |= {v.id for v in self.pending(stage)}
+            result.done = sum(1 for v in ids if v not in still)
+            result.left_for_next_run = overflow + sum(
+                1 for v in ids if v in still and v not in failed_ids)
+            status = "stopped" if result.stopped else "done"
+        except BaseException as e:
+            status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
+            raise
+        finally:
+            self._finish_job(job_id, result, status, error)
         return result

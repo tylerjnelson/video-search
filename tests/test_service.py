@@ -76,10 +76,10 @@ def lib(cfg):
 
 def test_search_json_shape_and_thumbnail_url(cfg, lib):
     client, _ = make_client(cfg)
-    r = client.get("/api/search", params={"q": "quick brown fox", "n": 5})
+    r = client.get("/api/search", params={"q": '"quick brown fox"', "n": 5})   # a phrase: keyword hit
     assert r.status_code == 200
     body = r.json()
-    assert body["query"] == "quick brown fox" and body["device"] == "cuda"
+    assert body["query"] == '"quick brown fox"' and body["device"] == "cuda"
     assert set(body["timings_ms"]) >= {"vector", "keyword", "total"}
     top = body["results"][0]
     assert top["video_id"] == lib.a and top["clip_id"] == lib.c0
@@ -90,8 +90,12 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     assert str(cfg.folders.sidecars) not in r.text
     assert top["more_total"] == 0                               # the other clip is a weak match
     assert top["similarity"] is not None and body["all"] is False
-    weak = client.get("/api/search", params={"q": "quick brown fox", "all": 1}).json()
+    weak = client.get("/api/search", params={"q": '"quick brown fox"', "all": 1}).json()
     assert weak["all"] is True and weak["results"][0]["more_total"] == 1
+    # without quotes the search is meaning-only: no keyword rank, and a snippet all the same
+    plain = client.get("/api/search", params={"q": "quick brown fox", "all": 1}).json()["results"][0]
+    assert plain["ranks"]["keyword"] is None and plain["snippet_is_match"] is False
+    assert plain["clip_id"] == lib.c0 and plain["snippet"] == "the quick brown fox"
 
 
 def test_search_cutoff_empty_shape_and_all_param(cfg, lib):
@@ -207,6 +211,14 @@ def test_html_references_only_local_assets(cfg):
         assert not re.search(r"https?://(?!localhost)", (WEB / name).read_text(encoding="utf-8")), name
     # untrusted text must never reach innerHTML
     assert "innerHTML" not in (WEB / "app.js").read_text(encoding="utf-8").replace("never innerHTML", "")
+
+
+def test_page_has_no_skip_captions_and_has_the_upgrade_button():
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    js = (WEB / "app.js").read_text(encoding="utf-8")
+    assert "kip captions" not in html and "opt-skip" not in html + js and "skip_captions" not in js
+    assert 'id="btn-upgrade"' in html and "/api/upgrade" in js
+    assert "Upgrade library (" in js and "out of date" in js
 
 
 def test_web_assets_are_in_the_package():
@@ -350,7 +362,7 @@ def test_serve_refuses_non_loopback_host(config_file, capsys):
 
 # ------------------------------------------------------------------ status
 
-def test_status_counts_inbox_and_missing(cfg, lib):
+def test_status_counts_inbox_and_out_of_date(cfg, lib):
     inbox = cfg.folders.inbox
     old, fresh = inbox / "old.mp4", inbox / "fresh.mp4"
     old.write_bytes(b"1")
@@ -366,8 +378,10 @@ def test_status_counts_inbox_and_missing(cfg, lib):
     assert s["inbox"] == {"ready": 1, "waiting": 1, "failed": 1}
     assert s["library"]["videos"] == 2 and s["library"]["duplicates"] == 1
     assert s["library"]["clips"] == 3 and s["library"]["searchable_clips"] == 3
-    assert s["missing"]["embeddings"] == {"videos": 2, "clips": 3}    # no stage records in this fixture
-    assert s["missing"]["captions"] == {"videos": 2}
+    # no stage records in this fixture: every stage is out of date for both videos
+    assert s["out_of_date"] == {"audio": {"videos": 2}, "caption": {"videos": 2},
+                                "embed": {"videos": 2, "clips": 3}, "videos": 2}
+    assert "missing" not in s
     assert s["model"] == {"loaded": False, "device": "cuda"}
     assert s["job"] == {"running": False, "kind": None, "stage": None, "external": False}
     client.get("/api/search", params={"q": "fox"})
@@ -385,11 +399,11 @@ class FakeIngest:
     calls = []
     searcher = None
 
-    def __init__(self, cfg, con, skip_optional, stop, progress):
-        self.stop, self.progress, self.skip = stop, progress, skip_optional
+    def __init__(self, cfg, con, stop, progress):
+        self.stop, self.progress = stop, progress
 
     def _go(self, kind, limit):
-        type(self).calls.append((kind, limit, self.skip, self.stop.deadline))
+        type(self).calls.append((kind, limit, self.stop.deadline))
         type(self).seen_device = type(self).searcher.device
         self.progress({"stage": "probe", "done": 0, "total": 3, "file": None})
         self.progress({"stage": "probe", "done": 1, "total": 3, "file": "b.mp4"})
@@ -404,6 +418,9 @@ class FakeIngest:
 
     def backfill(self, stage, limit=None):
         return self._go(stage, limit)
+
+    def upgrade(self, limit=None):
+        return self._go("upgrade", limit)
 
 
 @pytest.fixture
@@ -427,7 +444,7 @@ def test_job_lifecycle_progress_and_device_switch(fake):
     client, searcher = fake
     assert client.get("/api/jobs/current").json() == {"running": False, "job": None}
     assert searcher.device == "cuda"
-    r = client.post("/api/ingest", json={"limit": 5, "until": "23:59", "skip_captions": True})
+    r = client.post("/api/ingest", json={"limit": 5, "until": "23:59"})
     assert r.status_code == 200 and r.json()["started"]
     assert FakeIngest.started.wait(10)
     cur = client.get("/api/jobs/current").json()
@@ -435,7 +452,8 @@ def test_job_lifecycle_progress_and_device_switch(fake):
     assert cur["running"] and job["kind"] == "ingest" and job["stage"] == "probe"
     assert (job["files_done"], job["files_total"], job["current_file"]) == (1, 3, "b.mp4")
     assert job["started"].endswith("Z") and job["status"] == "running"
-    assert FakeIngest.calls[0][:3] == ("ingest", 5, True) and FakeIngest.calls[0][3] is not None
+    assert FakeIngest.calls[0][:2] == ("ingest", 5) and FakeIngest.calls[0][2] is not None
+    assert "skip_captions" not in job
     assert FakeIngest.seen_device == "cpu" and searcher.device == "cpu"      # GPU left to the job
     assert client.get("/api/search", params={"q": "fox"}).json()["device"] == "cpu"
     assert client.get("/api/status").json()["job"]["running"] is True
@@ -474,6 +492,21 @@ def test_second_job_gets_409_while_one_runs(fake):
     assert FakeIngest.calls[-1][:2] == ("caption", 3)
 
 
+def test_upgrade_endpoint_runs_an_upgrade_job(fake):
+    client, searcher = fake
+    r = client.post("/api/upgrade", json={"limit": 4, "until": "23:59"})
+    assert r.status_code == 200 and r.json()["job"]["kind"] == "upgrade"
+    assert FakeIngest.started.wait(10)
+    assert FakeIngest.calls[-1][:2] == ("upgrade", 4) and FakeIngest.calls[-1][2] is not None
+    assert searcher.device == "cpu"                                  # GPU left to the job
+    assert client.post("/api/upgrade", json={}).status_code == 409   # one job at a time
+    finish(client)
+    assert client.get("/api/jobs/current").json()["job"]["status"] == "done"
+    assert client.post("/api/upgrade").status_code == 200            # no body: no limit
+    finish(client)
+    assert FakeIngest.calls[-1][:2] == ("upgrade", None)
+
+
 def test_409_when_another_process_holds_the_lock(fake, cfg):
     client, searcher = fake
     other = JobLock(cfg.folders.data)
@@ -494,7 +527,7 @@ def test_cli_cannot_start_while_the_service_runs_a_job(fake, cfg, config_file, c
     client, _ = fake
     client.post("/api/ingest", json={})
     assert FakeIngest.started.wait(10)
-    for command in ("ingest", "caption", "embed"):
+    for command in ("ingest", "caption", "embed", "audio", "upgrade"):
         assert cli.main(["-c", str(config_file), command]) == 3
     assert "already running" in capsys.readouterr().err
     finish(client)
@@ -526,7 +559,9 @@ def test_job_option_validation_and_ids_only(fake):
     client, _ = fake
     bad = [("/api/ingest", {"until": "25:00"}), ("/api/ingest", {"until": "soon"}),
            ("/api/ingest", {"limit": -1}), ("/api/ingest", {"path": "/mnt/c"}),
-           ("/api/ingest", {"command": "rm -rf /"}),
+           ("/api/ingest", {"command": "rm -rf /"}), ("/api/ingest", {"skip_captions": True}),
+           ("/api/upgrade", {"skip_captions": False}), ("/api/upgrade", {"path": "/x"}),
+           ("/api/upgrade", {"until": "25:00"}), ("/api/upgrade", {"limit": -1}),
            ("/api/backfill", {"stage": "probe"}), ("/api/backfill", {}),
            ("/api/backfill", {"stage": "embed", "path": "/x"})]
     for url, body in bad:
@@ -556,7 +591,7 @@ def test_real_ingest_job_then_searchable(cfg, media):
     client, _ = make_client(cfg, inbox_cache_seconds=0)
     drop(media["red"], cfg.folders.inbox, "red.mp4")
     assert client.get("/api/status").json()["inbox"]["ready"] == 1
-    assert client.get("/api/search", params={"q": "hello there"}).json()["results"] == []
+    assert client.get("/api/search", params={"q": '"hello there"'}).json()["results"] == []
 
     r = client.post("/api/ingest", json={"limit": 10})
     assert r.status_code == 200
@@ -564,12 +599,13 @@ def test_real_ingest_job_then_searchable(cfg, media):
     job = client.get("/api/jobs/current").json()["job"]
     assert job["status"] == "done" and job["counts"]["done"] == 1 and job["error"] is None
 
-    found = client.get("/api/search", params={"q": "hello there"}).json()["results"]
+    found = client.get("/api/search", params={"q": '"hello there"'}).json()["results"]
     assert [x["file_name"] for x in found] == ["red.mp4"]
     assert client.get(found[0]["thumbnail"]).status_code == 200
     s = client.get("/api/status").json()
     assert s["inbox"]["ready"] == 0 and s["library"]["videos"] == 1
-    assert s["missing"]["embeddings"]["videos"] == 0
+    assert s["out_of_date"] == {"audio": {"videos": 0}, "caption": {"videos": 0},
+                                "embed": {"videos": 0, "clips": 0}, "videos": 0}
     listed = client.get("/api/jobs", params={"limit": 5}).json()["jobs"]
     assert listed[0]["kind"] == "ingest" and listed[0]["status"] == "done"
     assert listed[0]["counts"]["done"] == 1

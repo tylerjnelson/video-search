@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ENV_VAR = "VIDEOSEARCH_CONFIG"
+KEYWORD_MODES = ("quoted", "always", "never")
 FAILED_DIRNAME = "_failed"
 
 
@@ -57,6 +58,7 @@ class Search:
     min_similarity: float = 0.30      # cosine floor for results without a strong keyword hit
     similarity_margin: float = 0.12   # ... and max distance below the query's best cosine
     keyword_weight: float = 0.5       # RRF weight of the keyword retriever (vector is 1.0)
+    keyword_mode: str = "quoted"      # when the keyword retriever takes part: quoted | always | never
 
 
 @dataclass(frozen=True)
@@ -131,10 +133,14 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
     if folders.inbox == folders.library:
         raise ConfigError("[folders] inbox and library must be different folders")
 
+    search = Search(**_known(Search, _section(raw, "search"), "search"))
+    if search.keyword_mode not in KEYWORD_MODES:
+        raise ConfigError(f"[search] keyword_mode must be one of {', '.join(KEYWORD_MODES)}; "
+                          f"got {search.keyword_mode!r}")
     return Config(
         folders=folders,
         ingest=Ingest(**_known(Ingest, _section(raw, "ingest"), "ingest")),
-        search=Search(**_known(Search, _section(raw, "search"), "search")),
+        search=search,
         players=Players(**_known(Players, _section(raw, "players"), "players")),
         source=path,
     )

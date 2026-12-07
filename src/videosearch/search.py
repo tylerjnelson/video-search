@@ -5,7 +5,9 @@
 `unload()` frees the model (the matrix stays); `last_used` lets the service unload it
 after idle time.
 
-Retrievers (top `CANDIDATES` each, filters applied before truncation):
+Retrievers (top `CANDIDATES` each, filters applied before truncation). The keyword retriever
+takes part according to `keyword_mode`: "quoted" (default: only when the query contains a
+"quoted phrase", otherwise the search is meaning-only), "always" or "never".
   * vector:  query embedded with the query instruction, cosine via matrix product.
   * keyword: FTS5 BM25 over `clips_fts` (unicode61) and, for tokens of 3+ characters,
              `clips_fts_tri` (trigram, which is what finds CJK substrings). A clip's
@@ -45,6 +47,7 @@ from typing import Callable
 import numpy as np
 
 from . import db, embed
+from .config import KEYWORD_MODES
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +83,11 @@ def query_parts(text: str) -> list[tuple[str, bool]]:
     terms = [t for t in terms if any(ch.isalnum() for ch in t[0])]
     content = [t for t in terms if t[0].lower() not in STOPWORDS]
     return content or terms
+
+
+def has_quoted_phrase(text: str) -> bool:
+    """True when the query holds a "quoted phrase" with at least one letter or digit in it."""
+    return any(any(ch.isalnum() for ch in p) for p in _PHRASE.findall(text))
 
 
 def query_terms(text: str) -> list[str]:
@@ -177,13 +185,17 @@ class Searcher:
     def __init__(self, db_source: str | Path | sqlite3.Connection, sidecars: Path | None = None,
                  device: str = "cuda", weights: dict[str, float] | None = None,
                  reranker: Callable[[str, list[Row]], list[Row]] | None = None,
-                 min_similarity: float = MIN_SIMILARITY, margin: float = SIMILARITY_MARGIN):
+                 min_similarity: float = MIN_SIMILARITY, margin: float = SIMILARITY_MARGIN,
+                 keyword_mode: str = "quoted"):
+        if keyword_mode not in KEYWORD_MODES:
+            raise ValueError(f"keyword_mode must be one of {', '.join(KEYWORD_MODES)}")
         self._source = db_source
         self.sidecars = Path(sidecars) if sidecars else None
         self.device = device
         self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
         self.min_similarity = min_similarity
         self.margin = margin
+        self.keyword_mode = keyword_mode   # "quoted" | "always" | "never"
         self.hidden = 0               # clips the cutoff dropped in the last search
         self.reranker = reranker      # hook: (query, merged rows) -> reordered rows; off by default
         self.last_used: float | None = None   # time.time() of the last search
@@ -207,7 +219,8 @@ class Searcher:
         """A searcher for `cfg.folders` with the `[search]` weights and cutoff."""
         return cls(cfg.folders.db_path, sidecars=cfg.folders.sidecars, device=device,
                    weights={"keyword": cfg.search.keyword_weight},
-                   min_similarity=cfg.search.min_similarity, margin=cfg.search.similarity_margin)
+                   min_similarity=cfg.search.min_similarity, margin=cfg.search.similarity_margin,
+                   keyword_mode=cfg.search.keyword_mode)
 
     # ---- connection
 
@@ -426,7 +439,7 @@ class Searcher:
         con, own = self._connect()
         try:
             t = time.perf_counter()
-            if "keyword" in self.retrievers:
+            if "keyword" in self.retrievers and self._keyword_on(query):
                 word = self._fts_ranking(con, "clips_fts", word_expr, lang)
                 tri = self._fts_ranking(con, "clips_fts_tri", tri_expr, lang)
                 word, tri = self._gate(con, parts, word, tri)
@@ -450,6 +463,12 @@ class Searcher:
         self.timings["total"] = time.perf_counter() - t0
         self.last_used = time.time()
         return results
+
+    def _keyword_on(self, query: str) -> bool:
+        """Whether the keyword retriever takes part in this search (see `keyword_mode`)."""
+        if self.keyword_mode == "always":
+            return True
+        return self.keyword_mode == "quoted" and has_quoted_phrase(query)
 
     def _relevant(self, row: Row, best: float | None) -> bool:
         if row.ranks["keyword"] is not None or row.similarity is None or best is None:

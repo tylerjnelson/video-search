@@ -25,7 +25,8 @@ Variants:
 * `composed`: `Description: <visual caption>`, `Speech summary: <summary>`, `Audio: <notes>`,
   `Speech (<Language>): ...`, `On-screen text: ...`; `composed_novis` is the same without the
   Description line; `composed_nosum` is `composed` without the Speech summary line (it needs only
-  `caption_visual.json` and `audio.json`); `composed_tr` replaces the summary by `Speech summary
+  `caption_visual.json` and `audio.json`); since it was adopted, it is the text of the default
+  pipeline (`embed.clip_text`), and the same text with the library's own captions is what `embed` writes; `composed_tr` replaces the summary by `Speech summary
   (English): ...` from `speech_tr.json` (non-English speech only).
 
 `matrix_loader(name)` gives the eval harness a clip-vector matrix in the searcher's row order.
@@ -91,11 +92,12 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
         desc = f"Description: {visual.strip()}" if visual and visual.strip() else None
         gist = f"Speech summary (English): {summary.strip()}" if summary and summary.strip() else None
         parts = [desc, gist, audio_line, speech, on_screen]
-    elif variant in ("composed", "composed_novis", "composed_nosum"):
+    elif variant == "composed_nosum":      # what the default pipeline embeds
+        return embed.clip_text(visual, notes, transcript, language, ocr_text)
+    elif variant in ("composed", "composed_novis"):
         desc = f"Description: {visual.strip()}" if visual and visual.strip() \
             and variant != "composed_novis" else None
-        gist = f"Speech summary: {summary.strip()}" if summary and summary.strip() \
-            and variant != "composed_nosum" else None
+        gist = f"Speech summary: {summary.strip()}" if summary and summary.strip() else None
         parts = [desc, gist, audio_line, speech, on_screen]
     else:
         raise ValueError(f"unknown variant {variant!r} (available: {', '.join(VARIANTS)})")
@@ -106,10 +108,7 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
 
 def load_notes(sidecars: Path, sha: str) -> dict[int, str]:
     """Audio notes per clip index from `audio.json` ({} when the file is missing)."""
-    path = sidecars / sha / "audio.json"
-    if not path.exists():
-        return {}
-    return {int(i): c.get("notes") or "" for i, c in read_json(path).get("clips", {}).items()}
+    return audio.load_notes(sidecars / sha)
 
 
 def load_caption2(sidecars: Path, sha: str) -> dict[int, str]:

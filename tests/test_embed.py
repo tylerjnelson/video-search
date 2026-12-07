@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from videosearch import db, embed
+from videosearch import audio, db, embed
 from videosearch.cli import main
 from videosearch.config import ensure_folders, load_config
 from videosearch.ingest import CaptionStage, EmbedStage, Ingest, default_stages, pipeline_version
@@ -61,11 +61,23 @@ def test_frame_count(duration, src_fps, expected):
     assert embed.frame_count(duration, src_fps) == expected
 
 
-def test_fused_text_omits_empty_parts():
-    assert embed.fused_text("hi there", "SALE") == "Speech: hi there\nOn-screen text: SALE"
-    assert embed.fused_text("hi", None) == "Speech: hi"
-    assert embed.fused_text("  ", "SALE") == "On-screen text: SALE"
-    assert embed.fused_text(None, "") == ""
+def test_clip_text_format_and_empty_parts():
+    full = embed.clip_text("Two people talk.", "fast, excited speech in French; laughter",
+                           "bonjour", "French", "SALE")
+    assert full == ("Description: Two people talk.\nAudio: fast, excited speech in French; laughter\n"
+                    "Speech (French): bonjour\nOn-screen text: SALE")
+    assert embed.clip_text("A cat.", None, "hi", None, None) == "Description: A cat.\nSpeech: hi"
+    assert embed.clip_text(None, "loud", "  ", "English", "SALE") == "Audio: loud\nOn-screen text: SALE"
+    assert embed.clip_text("  ", "", None, "English", "") == ""
+    assert embed.clip_text(" A cat. ", None, None, None, None) == "Description: A cat."   # stripped
+
+
+def test_default_text_is_the_composed_nosum_experiment_text():
+    from videosearch import experiment as ex
+
+    args = ("Two people talk.", "fast speech in French", "bonjour", "French", "SALE")
+    assert ex.variant_text("composed_nosum", "bonjour", "SALE", "French", "fast speech in French", None,
+                           "Two people talk.", "a summary that is left out") == embed.clip_text(*args)
 
 
 def test_settings_hash_follows_settings(monkeypatch):
@@ -75,14 +87,27 @@ def test_settings_hash_follows_settings(monkeypatch):
     assert EmbedStage.version.endswith(before)  # fixed when the class is defined
 
 
-def test_embed_is_required_and_not_after_caption():
+def test_text_format_is_part_of_the_embed_version(monkeypatch):
+    assert embed.settings()["text_format"] == embed.TEXT_FORMAT == "composed-nosum:v1"
+    before = embed.settings_hash()
+    monkeypatch.setattr(embed, "TEXT_FORMAT", "composed-nosum:v2")
+    assert embed.settings_hash() != before
+
+
+def test_stage_order_needs_and_versions():
     stages = default_stages()
     names = [s.name for s in stages]
-    assert names.index("thumbs") < names.index("embed") < names.index("caption")
-    assert not EmbedStage.optional
-    # in pipeline_version, unlike captions
-    others = [s for s in stages if s.name != "embed"]
-    assert pipeline_version(stages) != pipeline_version(others)
+    assert names == ["probe", "transcribe", "segment", "ocr", "thumbs", "audio", "caption", "embed"]
+    by = {s.name: s for s in stages}
+    assert by["caption"].needs == ("segment",)                     # frames only
+    assert by["embed"].needs == ("probe", "transcribe", "segment", "ocr", "audio", "caption")
+    assert by["audio"].needs == ("probe", "transcribe", "segment")
+    assert [n for n in names if by[n].backfillable] == ["audio", "caption", "embed"]
+    # every stage is required and in pipeline_version
+    for s in stages:
+        others = [o for o in stages if o is not s]
+        assert pipeline_version(stages) != pipeline_version(others), s.name
+    assert not hasattr(EmbedStage, "optional") and not hasattr(CaptionStage, "optional")
 
 
 # ------------------------------------------------------------------ FTS and vectors
@@ -216,8 +241,9 @@ def test_ingest_embeds_clips(env, tmp_path, fake_embedder, fake_captioner):
 
     frames_n, fps, text = fake_embedder.calls[0]
     assert frames_n == 4 and fps == pytest.approx(2.0)
-    assert text == "On-screen text: When the meeting could have been an email"  # no audio track
-    assert fake_captioner.text not in text  # captions never feed the embedding
+    # the caption and the audio notes (no audio track: none) come first, then speech and on-screen text
+    assert text == (f"Description: {fake_captioner.text}\n"
+                    "On-screen text: When the meeting could have been an email")
 
     assert con.execute("SELECT COUNT(*) FROM clip_vec").fetchone()[0] == 1
     assert db.get_meta(con, "embed_model") == embed.MODEL
@@ -232,16 +258,40 @@ def test_ingest_embeds_clips(env, tmp_path, fake_embedder, fake_captioner):
 
 
 @needs_ffmpeg
-def test_embedding_works_without_captions(env, tmp_path, fake_embedder):
+def test_embed_text_uses_caption_audio_notes_speech_language_and_ocr(env, tmp_path, fake_embedder,
+                                                                     fake_captioner):
+    from videosearch import experiment as ex
+
+    cfg, con = env
+    video = tmp_path / "v.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=red:s=64x48:r=10:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(video)], check=True)
+    drop(video, cfg.folders.inbox)
+    assert Ingest(cfg, con).run().done == 1
+    row = con.execute("SELECT sha256, speech_lang FROM videos").fetchone()
+    clip = con.execute("SELECT transcript, ocr_text, caption FROM clips").fetchone()
+    notes = ex.load_notes(cfg.folders.sidecars, row["sha256"])[0]
+    assert "laughter" in notes and clip["transcript"]              # the fake tagger hears laughter
+    text = fake_embedder.calls[0][2]
+    assert text == embed.clip_text(clip["caption"], notes, clip["transcript"],
+                                   audio.language_name(row["speech_lang"]), clip["ocr_text"])
+    assert text.splitlines()[0].startswith("Description: ") and "\nAudio: " in text
+
+
+@needs_ffmpeg
+def test_caption_is_required_and_redoing_it_redoes_the_embedding(env, tmp_path, fake_embedder):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4"), cfg.folders.inbox)
-    assert Ingest(cfg, con, skip_optional=True).run().done == 1
-    assert "embed" in stage_names(con) and "caption" not in stage_names(con)
+    Ingest(cfg, con).run()
+    assert {"caption", "embed"} <= stage_names(con)
+    con.execute("UPDATE video_stages SET version='1' WHERE stage='caption'")   # an old caption
+    fake_embedder.calls.clear()
 
-    Ingest(cfg, con).backfill("caption")  # captions later: no re-embed, FTS follows
+    assert Ingest(cfg, con).backfill("caption").done == 1          # redone because its version is old
+    assert "embed" not in stage_names(con) and "caption" in stage_names(con)
+    assert Ingest(cfg, con).backfill("embed").done == 1
     assert len(fake_embedder.calls) == 1
-    assert "embed" in stage_names(con)
-    assert hits(con, "clips_fts", "square") == [1]
 
 
 @needs_ffmpeg
@@ -280,12 +330,14 @@ def test_backfill_embeddings_and_status(env, tmp_path, fake_embedder, config_fil
     fake_embedder.calls.clear()
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "embeddings missing: 2 video(s), 2 clip(s)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "out of date (videos): audio 0, caption 0, embed 2; 2 file(s) in all" in out
+    assert "clips without a vector: 2" in out
 
     assert main(["-c", str(config_file), "embed", "--limit", "1"]) == 0
     assert "embedded 1, failed 0" in capsys.readouterr().out
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "embeddings missing: 1 video(s), 1 clip(s)" in capsys.readouterr().out
+    assert "embed 1; 1 file(s) in all" in capsys.readouterr().out
 
     assert main(["-c", str(config_file), "embed"]) == 0
     assert "embedded 1, failed 0" in capsys.readouterr().out
@@ -293,7 +345,7 @@ def test_backfill_embeddings_and_status(env, tmp_path, fake_embedder, config_fil
     assert con.execute("SELECT COUNT(*) FROM clip_vec").fetchone()[0] == 2
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "embeddings missing" not in capsys.readouterr().out
+    assert "out of date" not in capsys.readouterr().out
     assert main(["-c", str(config_file), "embed"]) == 0
     assert "embedded 0" in capsys.readouterr().out
 

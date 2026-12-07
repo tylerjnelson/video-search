@@ -295,14 +295,16 @@ def test_stage_order_and_version():
     names = [s.name for s in stages]
     assert names.index("audio") > names.index("segment") and names.index("audio") > names.index("transcribe")
     audio_stage = stages[names.index("audio")]
-    assert audio_stage.backfillable and not audio_stage.optional
-    assert pipeline_version(stages) == pipeline_version([s for s in stages if s.name != "audio"])
-    assert all("audio" not in (s.needs or ()) for s in stages)       # nothing depends on it
+    assert audio_stage.backfillable
+    # the notes are part of the embedding text, so the stage is in pipeline_version ...
+    assert pipeline_version(stages) != pipeline_version([s for s in stages if s.name != "audio"])
+    # ... and redoing it redoes the embedding (only)
+    assert [s.name for s in stages if "audio" in (s.needs or ())] == ["embed"]
 
 
 @needs_ffmpeg
-def test_backfill_audio_leaves_other_stages_alone(env, tmp_path, fake_embedder, fake_captioner,
-                                                  fake_tagger, config_file, capsys):
+def test_backfill_audio_redoes_embed_but_not_captions(env, tmp_path, fake_embedder, fake_captioner,
+                                                      fake_tagger, config_file, capsys):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4", seconds=2), cfg.folders.inbox)
     Ingest(cfg, con).run()
@@ -310,22 +312,25 @@ def test_backfill_audio_leaves_other_stages_alone(env, tmp_path, fake_embedder, 
     con.execute("DELETE FROM video_stages WHERE stage='audio'")
     sidecar(cfg, con).unlink()
     before_embed, before_caption = len(fake_embedder.calls), len(fake_captioner.calls)
-    stages_before = {r[0] for r in con.execute("SELECT stage FROM video_stages")}
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "audio notes missing: 1" in capsys.readouterr().out
+    assert "audio 1, caption 0, embed 1" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("audio")
 
     assert (r.done, r.failed) == (1, 0) and sidecar(cfg, con).exists()
-    assert {x[0] for x in con.execute("SELECT stage FROM video_stages")} == stages_before | {"audio"}
-    assert (len(fake_embedder.calls), len(fake_captioner.calls)) == (before_embed, before_caption)
+    # the notes are embedded: the embed marker went with the redone audio stage, captions stayed
+    assert {x[0] for x in con.execute("SELECT stage FROM video_stages")} == \
+        {s.name for s in default_stages()} - {"embed"}
+    assert len(fake_captioner.calls) == before_caption
     assert Ingest(cfg, con).backfill("audio").done == 0                       # nothing left
+    assert Ingest(cfg, con).backfill("embed").done == 1
+    assert len(fake_embedder.calls) == before_embed + 1
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "audio notes missing" not in capsys.readouterr().out
+    assert "out of date" not in capsys.readouterr().out
 
 
 @needs_ffmpeg
-def test_redoing_audio_does_not_reset_embed_or_caption(env, tmp_path, fake_tagger):
+def test_redoing_audio_resets_embed_but_not_caption(env, tmp_path, fake_tagger):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4", seconds=2), cfg.folders.inbox)
     Ingest(cfg, con).run()
@@ -338,14 +343,14 @@ def test_redoing_audio_does_not_reset_embed_or_caption(env, tmp_path, fake_tagge
     stage.load()
     assert ing._run_stage(stage, video) is None
     names = {r[0] for r in con.execute("SELECT stage FROM video_stages")}
-    assert {"embed", "caption", "audio"} <= names
+    assert {"caption", "audio"} <= names and "embed" not in names
 
 
 @needs_ffmpeg
 def test_audio_cli_command(env, tmp_path, config_file, capsys):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4", seconds=2), cfg.folders.inbox)
-    Ingest(cfg, con, skip_optional=False).run()
+    Ingest(cfg, con).run()
     con.execute("DELETE FROM video_stages WHERE stage='audio'")
     assert main(["-c", str(config_file), "audio"]) == 0
     assert "audio notes for 1 video(s)" in capsys.readouterr().out

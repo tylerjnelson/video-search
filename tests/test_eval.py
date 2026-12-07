@@ -122,14 +122,40 @@ def test_run_variants(con, searcher_library, fake_embedder):
     orig = fake_embedder.embed_query
     fake_embedder.embed_query = lambda t: (calls.append(t), orig(t))[1]
     report = ev.run(s, [q, q2], [ev.VARIANTS[n] for n in ev.DEFAULT_VARIANTS])
-    assert set(report) == {"hybrid", "vector", "keyword", "hybrid_equal"}
+    assert set(report) == {"default", "vector", "hybrid", "keyword", "hybrid_equal"}
+    assert ev.DEFAULT_VARIANTS[0] == "default"                 # the per-query table is for the first
     assert len(calls) == 2                                     # model queried once per query text
     assert s.query_cache is None and s.retrievers == {"vector", "keyword"} and s.matrix_override is None
-    for name in ("hybrid", "vector", "keyword"):
+    for name in ("default", "hybrid", "vector", "keyword"):
         assert report[name]["summary"]["all"]["recall@1"] == 1.0
     assert report["keyword"]["queries"][0]["similarity"] is None
     assert report["vector"]["queries"][0]["similarity"] == pytest.approx(0.82, abs=0.1)
-    assert s.weights["keyword"] == 0.5                         # restored
+    assert s.weights["keyword"] == 0.5 and s.keyword_mode == "quoted"   # restored
+
+
+def test_default_variant_mirrors_the_search_defaults(con, searcher_library):
+    v1, v2, v3 = searcher_library
+    s = Searcher(con)                                         # the defaults: keyword only for quotes
+    assert s.keyword_mode == "quoted"
+    plain = ev.EvalQuery(1, "zebra crossing the street", "descriptive", ["alpha"], {v1}, ["alpha.mp4"])
+    quoted = ev.EvalQuery(2, '"ocean waves"', "spoken", ["beta"], {v2}, ["beta.mp4"])
+    d = ev.VARIANTS["default"]
+    assert d.keyword_mode is None and d.retrievers == {"vector", "keyword"}   # nothing overridden
+
+    def keyword_ranks(variant, query):
+        with ev.applied(s, ev.VARIANTS[variant]):
+            return [r.ranks["keyword"] for r in s.search(query.text, limit=10, all_matches=True)]
+
+    assert all(k is None for k in keyword_ranks("default", plain))          # vector only
+    assert 1 in keyword_ranks("default", quoted)                            # the phrase brings it in
+    assert 1 in keyword_ranks("hybrid", plain)                              # hybrid: every query
+    assert all(k is None for k in keyword_ranks("vector", quoted))
+    assert 1 in keyword_ranks("keyword", plain)                             # keyword-only works in any mode
+    assert s.keyword_mode == "quoted"                                       # restored
+    # without quotes `default` is the same ranking as `vector`
+    report = ev.run(s, [plain], [ev.VARIANTS["default"], ev.VARIANTS["vector"]])
+    assert report["default"]["queries"][0]["rank"] == report["vector"]["queries"][0]["rank"] == 1
+    assert report["default"]["queries"][0]["similarity"] == report["vector"]["queries"][0]["similarity"]
 
 
 def test_variant_hook_matrix_and_rerank(con, searcher_library):
@@ -169,14 +195,14 @@ def test_cli_eval_and_json(config_file, tmp_path, capsys):
     f.write_text("zebra crossing | alpha\nspoken: ocean waves | beta\nbroken | nonexistent\n",
                  encoding="utf-8")
     out = tmp_path / "out.json"
-    assert main(["-c", str(config_file), "eval", str(f), "--variants", "hybrid", "vector",
+    assert main(["-c", str(config_file), "eval", str(f), "--variants", "default", "hybrid",
                  "--json", str(out)]) == 0
     cap = capsys.readouterr()
     assert "line 3" in cap.err and "matches no video" in cap.err
-    assert "hybrid" in cap.out and "vector" in cap.out and "keyword " not in cap.out.split("Per query")[0]
+    assert "hybrid" in cap.out and "default" in cap.out and "keyword " not in cap.out.split("Per query")[0]
     assert "alpha.mp4" in cap.out
     data = json.loads(out.read_text(encoding="utf-8"))
-    assert set(data["variants"]) == {"hybrid", "vector"} and data["skipped"][0]["line"] == 3
+    assert set(data["variants"]) == {"default", "hybrid"} and data["skipped"][0]["line"] == 3
     assert data["variants"]["hybrid"]["summary"]["spoken"]["n"] == 1
     assert main(["-c", str(config_file), "eval", str(f), "--variants", "nope"]) == 2
 

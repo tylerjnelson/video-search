@@ -112,44 +112,66 @@ def test_ingest_writes_thumbs_and_captions(env, tmp_path, fake_captioner):
     assert len(fake_captioner.calls) == 1
 
 
-def test_skip_captions_then_backfill(env, tmp_path, fake_captioner, config_file, capsys):
+def test_caption_is_required_and_part_of_the_pipeline_version(env, tmp_path, fake_captioner):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4"), cfg.folders.inbox)
-
-    assert Ingest(cfg, con, skip_optional=True).run().done == 1
-    assert "caption" not in stage_names(con) and "thumbs" in stage_names(con)
-    assert con.execute("SELECT caption FROM clips").fetchone()[0] is None
-    assert fake_captioner.calls == []
-    # Captions are not part of the pipeline version, so skipping them changes nothing there.
+    assert Ingest(cfg, con).run().done == 1
+    assert {"caption", "thumbs"} <= stage_names(con)
+    assert con.execute("SELECT caption FROM clips").fetchone()[0] == fake_captioner.text
     assert con.execute("SELECT pipeline_version FROM videos").fetchone()[0] == \
         pipeline_version(default_stages())
+    without = [s for s in default_stages() if s.name != "caption"]
+    assert pipeline_version(default_stages()) != pipeline_version(without)
+
+
+def test_caption_stage_uses_the_visual_prompt_and_cleans_it(env, tmp_path, fake_captioner):
+    cfg, con = env
+    drop(make_video(tmp_path / "v.mp4"), cfg.folders.inbox)
+    fake_captioner.text = "A man waves. The transcript says hello."
+    Ingest(cfg, con).run()
+    # the stage's call is the plain one (defaults), whose prompt is the visual prompt
+    assert caption.PROMPT == caption.VISUAL_PROMPT and caption.MAX_NEW_TOKENS == caption.VISUAL_MAX_NEW_TOKENS
+    assert fake_captioner.prompts == []
+    assert con.execute("SELECT caption FROM clips").fetchone()[0] == "A man waves."
+    sha = con.execute("SELECT sha256 FROM videos").fetchone()[0]
+    out = json.loads((cfg.folders.sidecars / sha / "captions.json").read_text())
+    assert out["prompt"] == caption.VISUAL_PROMPT and out["max_new_tokens"] == 140
+    assert out["clips"] == {"0": "A man waves."} and out["uncleaned"] == {"0": fake_captioner.text}
+    assert "people or characters, what they do, the setting" in caption.PROMPT
+
+
+def test_old_caption_version_is_redone_by_backfill_and_shown_by_status(env, tmp_path, fake_captioner,
+                                                                       config_file, capsys):
+    cfg, con = env
+    drop(make_video(tmp_path / "v.mp4"), cfg.folders.inbox)
+    Ingest(cfg, con).run()
+    con.execute("UPDATE video_stages SET version='1' WHERE stage='caption'")
+    con.execute("UPDATE clips SET caption='old caption'")
+    fake_captioner.calls.clear()
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "captions missing: 1 video(s)" in capsys.readouterr().out
-
+    assert "out of date (videos): audio 0, caption 1, embed 1; 1 file(s) in all" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("caption")
     assert (r.done, r.failed, r.missing) == (1, 0, 0)
     assert con.execute("SELECT caption FROM clips").fetchone()[0] == fake_captioner.text
-    assert "caption" in stage_names(con)
-    assert (cfg.folders.library / "v.mp4").exists()  # stays in the library
-
-    assert Ingest(cfg, con).backfill("caption").done == 0  # nothing left
-    assert main(["-c", str(config_file), "status"]) == 0
-    assert "captions missing" not in capsys.readouterr().out
+    assert len(fake_captioner.calls) == 1
+    assert (cfg.folders.library / "v.mp4").exists()                # stays in the library
+    assert Ingest(cfg, con).backfill("caption").done == 0          # nothing left
 
 
 def test_backfill_limit_missing_and_failure(env, tmp_path, fake_captioner, caplog):
     cfg, con = env
     for color in ("red", "blue", "green"):
         drop(make_video(tmp_path / f"{color}.mp4", colors=(color,)), cfg.folders.inbox)
-    assert Ingest(cfg, con, skip_optional=True).run().done == 3
+    assert Ingest(cfg, con).run().done == 3
+    con.execute("DELETE FROM video_stages WHERE stage='caption'")
 
     first = con.execute("SELECT orig_name FROM videos ORDER BY id").fetchone()[0]
     (cfg.folders.library / first).rename(tmp_path / "moved-away.mp4")
     r = Ingest(cfg, con).backfill("caption", limit=2)
     assert (r.done, r.missing, r.left_for_next_run) == (1, 1, 1)
 
-    def broken(images, fps):
+    def broken(images, fps, prompt=None, max_new_tokens=None):
         raise RuntimeError("model fell over")
 
     fake_captioner.caption = broken
@@ -163,7 +185,7 @@ def test_backfill_limit_missing_and_failure(env, tmp_path, fake_captioner, caplo
     assert status == "done"
 
 
-def test_backfill_only_for_optional_stages(env):
+def test_backfill_only_for_backfillable_stages(env):
     cfg, con = env
     with pytest.raises(ValueError):
         Ingest(cfg, con).backfill("ocr")
@@ -172,7 +194,7 @@ def test_backfill_only_for_optional_stages(env):
 def test_thumb_stage_drops_thumbnails_of_removed_clips(env, tmp_path):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4"), cfg.folders.inbox)
-    Ingest(cfg, con, skip_optional=True).run()
+    Ingest(cfg, con).run()
     row = con.execute("SELECT id, path, sha256 FROM videos").fetchone()
     video = Video(row["id"], Path(row["path"]), row["sha256"], cfg.folders.sidecars / row["sha256"])
     stale = video.sidecars / "thumbs" / "3.jpg"
@@ -183,10 +205,11 @@ def test_thumb_stage_drops_thumbnails_of_removed_clips(env, tmp_path):
     assert not stale.exists() and (video.sidecars / "thumbs" / "0.jpg").exists()
 
 
-def test_caption_stage_is_optional_and_last():
+def test_caption_stage_comes_before_embed_and_is_required():
     stages = default_stages()
-    assert [s.name for s in stages if s.optional] == ["caption"]
-    assert isinstance(stages[-1], CaptionStage)
+    names = [s.name for s in stages]
+    assert names[-2:] == ["caption", "embed"] and isinstance(stages[-2], CaptionStage)
+    assert CaptionStage.backfillable and not hasattr(CaptionStage, "optional")
 
 
 # ------------------------------------------------------------------ rich caption prompt

@@ -30,9 +30,9 @@ def test_variant_text_audio():
     assert ex.variant_text("audio", "hi", None, None, None, None) == "Speech: hi"
     assert ex.variant_text("audio", None, None, None, "loud; music", None) == "Audio: loud; music"
     assert ex.variant_text("audio", None, None, None, None, None) == ""
-    # the speech/on-screen part of the normal embedding is a prefix of the audio variant
-    base = embed.fused_text("hi there", "SALE")
-    assert ex.variant_text("audio", "hi there", "SALE", None, "loud", None) == base + "\nAudio: loud"
+    # the speech and on-screen lines are the ones the default embedding text has
+    assert ex.variant_text("audio", "hi there", "SALE", None, "loud", None) == \
+        "Speech: hi there\nOn-screen text: SALE\nAudio: loud"
 
 
 def test_variant_text_rich():

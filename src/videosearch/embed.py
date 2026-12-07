@@ -1,10 +1,10 @@
 """Clip embeddings with Qwen3-VL-Embedding-2B.
 
-Each clip is embedded from its frames plus its speech and on-screen text in one
-pass, giving one L2-normalised 2048-d vector. Frames come from ffmpeg at 2 fps
-(at most 32, long side at most 768 px). Captions are not part of the input, so
-embedding never depends on them. The file name is not embedded either: it is
-searched through the keyword index, and the Phase 0 input did not include it.
+Each clip is embedded from its frames plus its text in one pass, giving one
+L2-normalised 2048-d vector. Frames come from ffmpeg at 2 fps (at most 32, long side
+at most 768 px). The text (`clip_text`) is the visual caption, the audio notes, the
+speech with its language and the on-screen text. The file name is not embedded: it is
+searched through the keyword index.
 
 Vectors are also written to a sidecar (`embed.npy`, float16, one row per clip
 index, plus `embed.json`), so the database can be rebuilt without the GPU.
@@ -34,7 +34,7 @@ MAX_LENGTH = 8192         # model input cap, in tokens
 TEXT_MAX_TOKENS = 1500    # 32 frames take ~5.8k tokens; this leaves room for the rest
 DOC_INSTRUCTION = "Represent the user's input."
 QUERY_INSTRUCTION = "Retrieve videos relevant to the query."
-TEXT_FORMAT = "speech+ocr:v1"  # bump when the layout of `clip_text` changes
+TEXT_FORMAT = "composed-nosum:v1"  # bump when the layout of `clip_text` changes
 
 
 def settings() -> dict:
@@ -61,11 +61,23 @@ def frame_count(duration: float, src_fps: float | None) -> int:
     return max(n - n % 2, 2)  # the model merges frame pairs
 
 
-def fused_text(transcript: str | None, ocr_text: str | None) -> str:
-    """`Speech: ...` and `On-screen text: ...`, leaving out the empty parts."""
+def clip_text(caption: str | None, notes: str | None, transcript: str | None,
+              language: str | None, ocr_text: str | None) -> str:
+    """The text part of a clip's embedding input, one line per part, empty parts left out:
+
+        Description: <visual caption>
+        Audio: <audio notes>
+        Speech (<Language>): <transcript>      (`Speech: ...` when the language is unknown)
+        On-screen text: <on-screen text>
+    """
     parts = []
+    if caption and caption.strip():
+        parts.append(f"Description: {caption.strip()}")
+    if notes and notes.strip():
+        parts.append(f"Audio: {notes.strip()}")
     if transcript and transcript.strip():
-        parts.append(f"Speech: {transcript.strip()}")
+        label = f"Speech ({language})" if language else "Speech"
+        parts.append(f"{label}: {transcript.strip()}")
     if ocr_text and ocr_text.strip():
         parts.append(f"On-screen text: {ocr_text.strip()}")
     return "\n".join(parts)

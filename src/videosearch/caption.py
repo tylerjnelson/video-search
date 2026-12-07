@@ -1,9 +1,9 @@
 """Short visual caption per clip with Qwen3-VL-2B-Instruct.
 
-The caption describes what is seen (people, objects, setting, actions, type of
-footage). It feeds keyword search, the optional text-only reranker and the
-results page, but is not part of the embedding input, so captions can be
-skipped at ingest and back-filled later without re-embedding.
+The caption describes what is seen (people, what they do, setting, type of footage, and a
+brief quote of meaningful on-screen text). It is part of the embedding text, feeds keyword
+search and the results page, and is a required ingest stage. The helpers further down
+(rich caption, speech summary, English rendering) belong to the experiments.
 """
 
 from __future__ import annotations
@@ -22,12 +22,17 @@ log = logging.getLogger(__name__)
 MODEL = "Qwen/Qwen3-VL-2B-Instruct"
 FRAMES = 8              # evenly spaced frames per clip
 FRAME_MAX_SIDE = 768
-MAX_NEW_TOKENS = 120    # greedy decoding
-PROMPT = (
+
+# The ingest stage's caption: from the frames alone, no transcript or audio notes in the prompt.
+VISUAL_MAX_NEW_TOKENS = 140   # greedy decoding
+VISUAL_PROMPT = (
     "Describe what is visually shown in this video for a search index, in 2-3 sentences. "
-    "Mention the people or characters, objects, setting, actions and the type of footage "
-    "(e.g. video game, screen recording, selfie video). Do not transcribe any on-screen text."
+    "Mention the people or characters, what they do, the setting and the type of footage "
+    "(e.g. video game, screen recording, selfie video). When a meaningful caption or message "
+    "is visible on screen, quote it briefly; skip usernames, handles and watermarks."
 )
+PROMPT = VISUAL_PROMPT
+MAX_NEW_TOKENS = VISUAL_MAX_NEW_TOKENS
 
 
 # --------------------------------------------------------------------------- rich caption
@@ -59,14 +64,8 @@ RICH_INSTRUCTION = (
 # --------------------------------------------------------------------------- composed pieces
 
 # The `composed` experiment builds the embedding text from separate, simpler calls: a visual
-# caption from the frames alone, and a speech summary from the transcript alone (text-only).
-VISUAL_MAX_NEW_TOKENS = 140
-VISUAL_PROMPT = (
-    "Describe what is visually shown in this video for a search index, in 2-3 sentences. "
-    "Mention the people or characters, what they do, the setting and the type of footage "
-    "(e.g. video game, screen recording, selfie video). When a meaningful caption or message "
-    "is visible on screen, quote it briefly; skip usernames, handles and watermarks."
-)
+# caption from the frames alone (now the ingest stage's caption), and a speech summary from the
+# transcript alone (text-only).
 SPEECH_MAX_NEW_TOKENS = 80
 SPEECH_TRANSCRIPT_MAX_CHARS = 1500
 SPEECH_PROMPT = (

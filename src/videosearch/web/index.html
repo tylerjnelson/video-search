@@ -24,7 +24,7 @@
   <section id="view-search" role="tabpanel" aria-labelledby="tab-search">
     <form id="search-form" class="searchbar" role="search" autocomplete="off">
       <label class="sr-only" for="q">Search query</label>
-      <input id="q" name="q" type="search" placeholder="Describe a scene, a quote, or on-screen text" autofocus>
+      <input id="q" name="q" type="search" placeholder="Describe a scene (use &quot;quotes&quot; for an exact phrase)" autofocus>
       <label class="sr-only" for="lang">Language</label>
       <select id="lang" name="lang"><option value="">All languages</option></select>
       <label class="sr-only" for="count">Number of results</label>
@@ -67,15 +67,16 @@
         <label>Stop at
           <input id="opt-until" type="time">
         </label>
-        <label class="check"><input id="opt-skip" type="checkbox"> Skip captions</label>
       </div>
       <div class="actions">
         <button type="submit" id="btn-ingest" class="primary">Ingest now</button>
-        <button type="button" id="btn-backfill-embed" data-stage="embed">Back-fill embeddings</button>
+        <button type="button" id="btn-upgrade">Upgrade library</button>
+        <button type="button" id="btn-backfill-audio" data-stage="audio">Back-fill audio</button>
         <button type="button" id="btn-backfill-caption" data-stage="caption">Back-fill captions</button>
+        <button type="button" id="btn-backfill-embed" data-stage="embed">Back-fill embeddings</button>
       </div>
       <p id="ingest-msg" class="msg" role="status"></p>
-      <p class="muted small">Limit 0 means no limit. The limit and stop time also apply to back-fills.</p>
+      <p class="muted small">Limit 0 means no limit. The limit and stop time also apply to the upgrade and the back-fills. Upgrade runs the out-of-date audio, caption and embedding stages in order.</p>
     </form>
     <div class="panel">
       <h3>Recent jobs</h3>

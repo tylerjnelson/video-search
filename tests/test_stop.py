@@ -131,33 +131,36 @@ def test_deadline_passing_mid_run(env, drop_three):
     assert (r.done, r.unfinished) == (2, 1)
 
 
-def test_stop_during_optional_stage_leaves_file_in_inbox(env, drop_three, fake_captioner):
+def test_stop_during_caption_stage_leaves_files_in_inbox(env, drop_three, fake_captioner):
     cfg, con = env
     stop = StopSignal()
     orig = fake_captioner.caption
 
-    def caption_then_stop(images, fps):
+    def caption_then_stop(images, fps, prompt=None, max_new_tokens=None):
         stop.requested = True
         return orig(images, fps)
 
     fake_captioner.caption = caption_then_stop
     r = Ingest(cfg, con, stop=stop).run()
 
-    assert (r.done, r.unfinished) == (1, 2)
+    # the stop comes after the first caption; embedding (the last stage) never starts
+    assert (r.done, r.unfinished) == (0, 3)
+    assert len(list(cfg.folders.inbox.glob("*.mp4"))) == 3
     r = Ingest(cfg, con).run()
-    assert (r.resumed, r.done) == (2, 2)
+    assert (r.resumed, r.done) == (3, 3)
 
 
 # ------------------------------------------------------------------ back-fill
 
 def test_backfill_stops_and_counts_the_rest(env, drop_three, fake_captioner):
     cfg, con = env
-    assert Ingest(cfg, con, skip_optional=True).run().done == 3
+    assert Ingest(cfg, con).run().done == 3
+    con.execute("DELETE FROM video_stages WHERE stage='caption'")
 
     stop = StopSignal()
     orig = fake_captioner.caption
 
-    def caption_then_stop(images, fps):
+    def caption_then_stop(images, fps, prompt=None, max_new_tokens=None):
         stop.requested = True
         return orig(images, fps)
 

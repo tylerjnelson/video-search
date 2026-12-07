@@ -36,7 +36,7 @@ from . import db
 from .cli import parse_until
 from .config import Config
 from .inbox import scan_inbox, video_files
-from .ingest import CaptionStage, EmbedStage, Ingest, Stage, StopSignal
+from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
 from .search import Searcher
 from .winopen import Launcher, LaunchError
@@ -57,9 +57,9 @@ VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
 IngestFactory = Callable[..., Ingest]
 
 
-def default_ingest_factory(cfg: Config, con, skip_optional: bool, stop: StopSignal,
+def default_ingest_factory(cfg: Config, con, stop: StopSignal,
                            progress: Callable[[dict], None]) -> Ingest:
-    return Ingest(cfg, con, skip_optional=skip_optional, stop=stop, progress=progress)
+    return Ingest(cfg, con, stop=stop, progress=progress)
 
 
 def _iso(epoch: float) -> str:
@@ -109,9 +109,8 @@ class JobManager:
 
     # ---- control
 
-    def start(self, kind: str, *, limit: int | None, until: float | None = None,
-              skip_captions: bool = False) -> dict:
-        """Start `kind` ("ingest", "embed", "caption" or "audio"); raises `JobBusy`."""
+    def start(self, kind: str, *, limit: int | None, until: float | None = None) -> dict:
+        """Start `kind` ("ingest", "upgrade", "embed", "caption" or "audio"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
@@ -123,7 +122,7 @@ class JobManager:
                 job = {"kind": kind, "stage": None, "files_done": 0, "files_total": 0,
                        "current_file": None, "started": _iso(time.time()), "job_id": None,
                        "status": "running", "stopping": False, "limit": limit,
-                       "until": _iso(until) if until else None, "skip_captions": skip_captions,
+                       "until": _iso(until) if until else None,
                        "counts": None, "failures": [], "error": None, "finished": None}
                 self._job, self._stop, self._file_lock = job, stop, file_lock
                 self._thread = threading.Thread(target=self._run, args=(job, stop), daemon=False,
@@ -157,10 +156,11 @@ class JobManager:
         con = None
         try:
             con = db.connect(cfg.folders.db_path)
-            ing = self.factory(cfg, con, job["skip_captions"], stop,
-                               lambda ev: self._progress(job, ev))
+            ing = self.factory(cfg, con, stop, lambda ev: self._progress(job, ev))
             if job["kind"] == "ingest":
                 result = ing.run(limit=job["limit"])
+            elif job["kind"] == "upgrade":
+                result = ing.upgrade(limit=job["limit"])
             else:
                 result = ing.backfill(job["kind"], limit=job["limit"])
             status = "stopped" if result.stopped else "done"
@@ -215,24 +215,11 @@ class _Options(BaseModel):
         return v
 
 
-class IngestOptions(_Options):
-    skip_captions: bool = False
-
-
 class BackfillOptions(_Options):
     stage: Literal["embed", "caption", "audio"]
 
 
 # --------------------------------------------------------------------------- app
-
-def _pending_videos(con, stage: Stage) -> list[int]:
-    """Ids of library videos that lack `stage` at its current version."""
-    return [r[0] for r in con.execute(
-        "SELECT v.id FROM videos v LEFT JOIN video_stages s "
-        "ON s.video_id=v.id AND s.stage=? AND s.version=? "
-        "WHERE v.status='done' AND v.duplicate_of IS NULL AND s.video_id IS NULL",
-        (stage.name, stage.version))]
-
 
 def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launcher | None = None,
                ingest_factory: IngestFactory = default_ingest_factory,
@@ -356,19 +343,25 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
 
     # ---- jobs
 
-    def start_job(kind: str, limit: int | None, until: str | None, skip_captions: bool = False):
+    def start_job(kind: str, limit: int | None, until: str | None):
         until_ts = parse_until(until) if until else None
         try:
-            job = jobs.start(kind, limit=limit or None, until=until_ts, skip_captions=skip_captions)
+            job = jobs.start(kind, limit=limit or None, until=until_ts)
         except JobBusy as e:
             raise HTTPException(409, str(e)) from None
         return {"started": True, "job": job}
 
     @app.post("/api/ingest")
-    def api_ingest(opts: IngestOptions | None = None):
-        opts = opts or IngestOptions()
+    def api_ingest(opts: _Options | None = None):
+        opts = opts or _Options()
         limit = cfg.ingest.default_limit if opts.limit is None else opts.limit
-        return start_job("ingest", limit, opts.until, opts.skip_captions)
+        return start_job("ingest", limit, opts.until)
+
+    @app.post("/api/upgrade")
+    def api_upgrade(opts: _Options | None = None):
+        """Run the out-of-date audio, caption and embed stages on library files."""
+        opts = opts or _Options()
+        return start_job("upgrade", opts.limit, opts.until)
 
     @app.post("/api/backfill")
     def api_backfill(opts: BackfillOptions):
@@ -412,14 +405,15 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             by_status = {r["status"]: r["n"] for r in con.execute(
                 "SELECT status, COUNT(*) AS n FROM videos GROUP BY status")}
             clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
-            no_vec = _pending_videos(con, EmbedStage())
-            no_cap = _pending_videos(con, CaptionStage())
+            stale = out_of_date(con)
+            embed_ids = stale.get("embed", [])
             clips_no_vec = 0
-            for i in range(0, len(no_vec), 500):
-                part = no_vec[i:i + 500]
+            for i in range(0, len(embed_ids), 500):
+                part = embed_ids[i:i + 500]
                 clips_no_vec += con.execute(
                     f"SELECT COUNT(*) FROM clips WHERE video_id IN ({','.join('?' * len(part))})",
                     part).fetchone()[0]
+        every = set().union(*stale.values()) if stale else set()
         running = jobs.running()
         cur = jobs.current()["job"] if running else None
         return {
@@ -427,8 +421,10 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             "library": {"videos": by_status.get("done", 0), "duplicates": by_status.get("duplicate", 0),
                         "failed": by_status.get("failed", 0), "clips": clips,
                         "searchable_clips": searcher.clip_count},
-            "missing": {"embeddings": {"videos": len(no_vec), "clips": clips_no_vec},
-                        "captions": {"videos": len(no_cap)}},
+            "out_of_date": {"audio": {"videos": len(stale.get("audio", []))},
+                            "caption": {"videos": len(stale.get("caption", []))},
+                            "embed": {"videos": len(embed_ids), "clips": clips_no_vec},
+                            "videos": len(every)},
             "model": {"loaded": searcher.loaded, "device": searcher.device},
             "job": {"running": running, "kind": cur["kind"] if cur else None,
                     "stage": cur["stage"] if cur else None, "external": jobs.external_busy()},

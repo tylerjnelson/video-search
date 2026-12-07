@@ -5,9 +5,17 @@ import pytest
 
 from videosearch import db, embed, search
 from videosearch.cli import main
-from videosearch.config import ensure_folders, load_config
-from videosearch.search import Searcher
+from videosearch.config import ConfigError, ensure_folders, load_config
+from videosearch.search import Searcher as _Searcher
 from conftest import FakeEmbedder
+
+
+class Searcher(_Searcher):
+    """Most tests exercise the keyword retriever, so it is on for every query here; the
+    tests of the default ("quoted") use `_Searcher` directly."""
+
+    def __init__(self, *args, keyword_mode="always", **kwargs):
+        super().__init__(*args, keyword_mode=keyword_mode, **kwargs)
 
 
 def add_video(con, name, speech="en", text=None, status="done", duplicate_of=None, path=None):
@@ -311,6 +319,71 @@ def test_config_defaults_and_searcher_from_config(config_file):
     cfg = load_config(config_file)
     s = Searcher.from_config(cfg, device="cpu")
     assert (s.min_similarity, s.margin, s.weights) == (0.30, 0.12, {"vector": 1.0, "keyword": 0.5})
+    assert cfg.search.keyword_mode == "quoted" and s.keyword_mode == "quoted"   # meaning first
+
+
+def test_keyword_mode_from_config(tmp_path, config_file):
+    text = config_file.read_text()
+    for mode in ("always", "never"):
+        path = tmp_path / f"{mode}.toml"
+        path.write_text(text + f'\n[search]\nkeyword_mode = "{mode}"\n')
+        assert Searcher.from_config(load_config(path), device="cpu").keyword_mode == mode
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text + '\n[search]\nkeyword_mode = "sometimes"\n')
+    with pytest.raises(ConfigError, match="keyword_mode"):
+        load_config(bad)
+    with pytest.raises(ValueError):
+        _Searcher(db.connect(":memory:"), keyword_mode="sometimes")
+
+
+# ------------------------------------------------------------------ keyword mode
+
+def _mode_library(con):
+    """One clip whose words match the query and one whose vector does."""
+    words = add_clip(con, add_video(con, "w.mp4"), 0, vec_text="mountain snow",
+                     transcript="the zorblat word is spoken here")
+    vector = add_clip(con, add_video(con, "v.mp4"), 0, vec_text="zorblat", transcript="nothing relevant")
+    return words, vector
+
+
+def test_default_mode_is_vector_only_unless_the_query_has_a_quoted_phrase(con):
+    words, vector = _mode_library(con)
+    s = _Searcher(con)                                   # the defaults
+    assert s.keyword_mode == "quoted"
+    res = s.search("zorblat", all_matches=True)
+    assert res[0].clip_id == vector and all(r.ranks["keyword"] is None for r in res)
+    assert s.timings["keyword"] < 0.01
+    res = s.search('"zorblat"', all_matches=True)        # a quoted phrase brings the keyword retriever in
+    by = {r.clip_id: r for r in res}
+    assert by[words].ranks["keyword"] == 1 and by[vector].ranks["keyword"] is None
+    assert by[words].snippet_is_match and "«zorblat»" in by[words].snippet.lower()
+
+
+def test_quote_marks_without_a_phrase_do_not_count(con):
+    _mode_library(con)
+    s = _Searcher(con)
+    for q in ('zorblat "', 'zorblat ""', 'zorblat " "', 'zorblat "()"'):
+        assert all(r.ranks["keyword"] is None for r in s.search(q, all_matches=True)), q
+    assert search.has_quoted_phrase('say "hi" now') and not search.has_quoted_phrase("say hi now")
+
+
+def test_mode_always_and_never(con):
+    words, vector = _mode_library(con)
+    always = _Searcher(con, keyword_mode="always").search("zorblat", all_matches=True)
+    assert {r.clip_id: r.ranks["keyword"] for r in always}[words] == 1
+    never = _Searcher(con, keyword_mode="never")
+    assert all(r.ranks["keyword"] is None for r in never.search('"zorblat"', all_matches=True))
+
+
+def test_vector_only_results_still_show_a_snippet(con):
+    cid = add_clip(con, add_video(con, "s.mp4"), 0, vec_text="a quiet harbour at dawn",
+                   transcript="word " * 100, caption="boats in a harbour")
+    cap = add_clip(con, add_video(con, "c.mp4"), 0, vec_text="a cat on a sofa", caption="a cat sleeping on a sofa")
+    res = {r.clip_id: r for r in _Searcher(con).search("a quiet harbour at dawn", all_matches=True)}
+    r = res[cid]
+    assert r.ranks["keyword"] is None and not r.snippet_is_match
+    assert r.snippet.startswith("word word") and 190 <= len(r.snippet) <= 202 and r.snippet.endswith("…")
+    assert res[cap].snippet == "a cat sleeping on a sofa"          # no transcript or OCR: the caption
 
 
 # ------------------------------------------------------------------ filters, duplicates, status
@@ -449,13 +522,13 @@ def library(config_file):
 
 
 def test_cli_text_output(library, capsys):
-    assert main(["-c", str(library), "search", "zorblat"]) == 0
+    assert main(["-c", str(library), "search", '"zorblat"']) == 0     # a quoted phrase: keyword hit
     out = capsys.readouterr().out.splitlines()
     assert out[0].startswith(" 1  match ") and "talk.mp4  1:05–2:05  [en/ja]" in out[0]
     assert "more" not in out[0]          # the unrelated second clip is cut off
     assert "«ZORBLAT»" in out[1]
     assert len(out) == 2
-    assert main(["-c", str(library), "search", "zorblat", "--all"]) == 0
+    assert main(["-c", str(library), "search", '"zorblat"', "--all"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert "talk.mp4  1:05–2:05  [en/ja] +1 more" in out[0]
     assert any("other.mp4" in line for line in out)
@@ -471,10 +544,10 @@ def test_cli_options(library, capsys):
 
 
 def test_cli_json(library, capsys):
-    assert main(["-c", str(library), "search", "zorblat", "-n", "5", "--json", "--all"]) == 0
+    assert main(["-c", str(library), "search", '"zorblat"', "-n", "5", "--json", "--all"]) == 0
     data = json.loads(capsys.readouterr().out)
     assert data["all"] is True
-    assert data["query"] == "zorblat" and "total" in data["timings_ms"]
+    assert data["query"] == '"zorblat"' and "total" in data["timings_ms"]
     first = data["results"][0]
     assert first["file_name"] == "talk.mp4" and first["start"] == 65 and first["more_total"] == 1
     assert first["ranks"]["keyword"] == 1 and "«ZORBLAT»" in first["snippet"]

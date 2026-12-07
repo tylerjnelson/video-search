@@ -36,12 +36,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     rows = con.execute("SELECT status, COUNT(*) AS n FROM videos GROUP BY status").fetchall()
     counts = {r["status"]: r["n"] for r in rows}
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
-    from .ingest import AudioStage, CaptionStage, EmbedStage, Ingest
+    from .ingest import out_of_date
 
-    captions, embeddings, notes = CaptionStage(), EmbedStage(), AudioStage()
-    no_captions = len(Ingest(cfg, con, stages=[captions]).pending(captions))
-    no_vectors = Ingest(cfg, con, stages=[embeddings]).pending(embeddings)
-    no_audio = len(Ingest(cfg, con, stages=[notes]).pending(notes))
+    stale = out_of_date(con)
     clips_no_vector = con.execute(
         "SELECT COUNT(*) FROM clips c JOIN videos v ON v.id=c.video_id "
         "WHERE v.status='done' AND v.duplicate_of IS NULL "
@@ -54,13 +51,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if counts:
         print(" (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + ")", end="")
     print(f"\nclips: {clips}")
-    if no_vectors:
-        print(f"embeddings missing: {len(no_vectors)} video(s), {clips_no_vector} clip(s) "
-              "(run `videosearch embed`)")
-    if no_captions:
-        print(f"captions missing: {no_captions} video(s) (run `videosearch caption`)")
-    if no_audio:
-        print(f"audio notes missing: {no_audio} video(s) (run `videosearch audio`)")
+    if any(stale.values()):
+        every = len(set().union(*stale.values()))
+        print("out of date (videos): " + ", ".join(f"{name} {len(ids)}" for name, ids in stale.items())
+              + f"; {every} file(s) in all (run `videosearch upgrade`)")
+    if clips_no_vector:
+        print(f"clips without a vector: {clips_no_vector}")
     return 0
 
 
@@ -150,8 +146,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     con = db.connect(cfg.folders.db_path)
     try:
         with ctrl_c_stops(stop):
-            r = Ingest(cfg, con, skip_optional=args.skip_captions, stop=stop).run(
-                limit=limit or None)
+            r = Ingest(cfg, con, stop=stop).run(limit=limit or None)
     finally:
         con.close()
         lock.release()
@@ -228,6 +223,30 @@ def cmd_audio(args: argparse.Namespace) -> int:
         con.close()
         lock.release()
     print(f"audio notes for {r.done} video(s), failed {r.failed}, missing from library "
+          f"{r.missing}, left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
+def cmd_upgrade(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "upgrade")
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).upgrade(limit=args.limit or None)
+    finally:
+        con.close()
+        lock.release()
+    ran = ", ".join(f"{name} {n}" for name, n in r.stages.items()) or "nothing to do"
+    print(f"upgraded {r.done} file(s) ({ran}), failed {r.failed}, missing from library "
           f"{r.missing}, left for next run {r.left_for_next_run}")
     for name in r.failures:
         print(f"  failed: {name} (see logs/ingest.log)")
@@ -441,19 +460,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     ing = sub.add_parser("ingest", help="process ready files in the inbox")
     ing.add_argument("--limit", type=int, help="max files this run (default from config; 0 = no limit)")
-    ing.add_argument("--skip-captions", action="store_true",
-                     help="skip visual captions (faster); back-fill later with `caption`")
     ing.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     ing.add_argument("-v", "--verbose", action="store_true", help="debug output")
     ing.set_defaults(func=cmd_ingest)
 
-    cap = sub.add_parser("caption", help="add missing visual captions to library files")
+    cap = sub.add_parser("caption", help="add missing or out-of-date visual captions to library files")
     cap.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     cap.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     cap.add_argument("-v", "--verbose", action="store_true", help="debug output")
     cap.set_defaults(func=cmd_caption)
 
-    emb = sub.add_parser("embed", help="add missing clip embeddings to library files")
+    emb = sub.add_parser("embed", help="add missing or out-of-date clip embeddings to library files")
     emb.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     emb.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     emb.add_argument("-v", "--verbose", action="store_true", help="debug output")
@@ -465,6 +482,13 @@ def build_parser() -> argparse.ArgumentParser:
     aud.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     aud.add_argument("-v", "--verbose", action="store_true", help="debug output")
     aud.set_defaults(func=cmd_audio)
+
+    upg = sub.add_parser("upgrade", help="bring library files up to date: run the out-of-date "
+                                         "audio, caption and embed stages, in that order")
+    upg.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+    upg.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    upg.set_defaults(func=cmd_upgrade)
 
     exp = sub.add_parser("experiment", help="experiments on top of the index (nothing in the "
                                             "default pipeline changes)")
@@ -485,7 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
         e.set_defaults(func=cmd_experiment)
 
     sea = sub.add_parser("search", help="search the library")
-    sea.add_argument("query", help='words to look for; "quoted text" matches as a phrase')
+    sea.add_argument("query", help='describe what you look for; "quoted text" also matches the exact phrase')
     sea.add_argument("-n", "--limit", type=int, default=20, help="max videos (default 20)")
     sea.add_argument("--lang", help="only videos whose speech or on-screen text language is this code")
     sea.add_argument("--all", action="store_true", help="also show weak matches (no relevance cutoff)")
@@ -496,7 +520,7 @@ def build_parser() -> argparse.ArgumentParser:
     evl = sub.add_parser("eval", help="measure search quality on a file of queries with known answers")
     evl.add_argument("file", help="query file (see eval/queries.example.txt)")
     evl.add_argument("--variants", nargs="+", metavar="NAME",
-                     help="variants to compare (default: hybrid, vector, keyword, hybrid_equal; the "
+                     help="variants to compare (default: default, vector, hybrid, keyword, hybrid_equal; the "
                           "experiments audio, rich, composed, composed_novis, composed_nosum, composed_tr and their _hybrid forms need `experiment embed`); "
                           "the per-query table is for the first one")
     evl.add_argument("--json", metavar="PATH", help="write all results as JSON")

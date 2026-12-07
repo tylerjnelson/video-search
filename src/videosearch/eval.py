@@ -157,6 +157,7 @@ def load_query_file(path: str | Path, con: sqlite3.Connection
 class Variant:
     """One way of searching. Everything except the name is optional.
 
+    `keyword_mode` overrides the searcher's mode for this variant (None: as configured).
     `matrix(searcher)` may return a replacement clip-vector matrix (rows in the order of
     `searcher._ids`, float16 or float32, same width as the query vectors); `rerank` is the
     searcher's reranker hook, `(query, rows) -> rows`. Embedding-level variants (caption in
@@ -164,56 +165,74 @@ class Variant:
     name: str
     retrievers: frozenset[str] = frozenset({"vector", "keyword"})
     weights: dict[str, float] | None = None
+    keyword_mode: str | None = None
     matrix: Callable[[Searcher], np.ndarray | None] | None = None
     rerank: Callable[[str, list[Row]], list[Row]] | None = None
     description: str = ""
 
 
+_BOTH = frozenset({"vector", "keyword"})
+_VECTOR = frozenset({"vector"})
+
+# `default`, `vector`, `hybrid`, `keyword` and `hybrid_equal` search the live index, so they follow the
+# pipeline: since the visual caption, audio notes, speech and on-screen text became the embedding text,
+# `vector` is what `composed_nosum` was. (Results from before that change used the speech + on-screen
+# text vectors and are not comparable.) The keyword retriever is forced on (`always`) in the variants that
+# name it, so they keep their meaning whatever `[search] keyword_mode` says.
 VARIANTS: dict[str, Variant] = {v.name: v for v in (
-    Variant("hybrid", description="current defaults"),
-    Variant("vector", retrievers=frozenset({"vector"}), description="vector retriever only"),
-    Variant("keyword", retrievers=frozenset({"keyword"}), description="keyword retriever only"),
-    Variant("hybrid_equal", weights={"keyword": 1.0}, description="keyword weight 1.0"),
+    Variant("default", description="the search defaults: keyword retriever only for quoted phrases"),
+    Variant("vector", retrievers=_VECTOR, description="vector retriever only"),
+    Variant("hybrid", keyword_mode="always", description="vector + keyword retriever on every query"),
+    Variant("keyword", retrievers=frozenset({"keyword"}), keyword_mode="always",
+            description="keyword retriever only"),
+    Variant("hybrid_equal", weights={"keyword": 1.0}, keyword_mode="always",
+            description="hybrid with keyword weight 1.0"),
     # Experimental vectors (`videosearch experiment embed`): same frames, different text part.
-    # The keyword index is the normal one, so only the vector side changes.
-    Variant("audio", retrievers=frozenset({"vector"}), matrix=matrix_loader("audio"),
+    # The keyword index is the normal one, so only the vector side changes. `composed_nosum` is
+    # the text the default pipeline embeds now.
+    Variant("audio", retrievers=_VECTOR, matrix=matrix_loader("audio"),
             description="vector only; text part adds audio notes and the speech language"),
-    Variant("rich", retrievers=frozenset({"vector"}), matrix=matrix_loader("rich"),
+    Variant("rich", retrievers=_VECTOR, matrix=matrix_loader("rich"),
             description="vector only; text part is caption2, audio notes, speech, on-screen text"),
-    Variant("audio_hybrid", matrix=matrix_loader("audio"), description="audio vectors + keyword"),
-    Variant("rich_hybrid", matrix=matrix_loader("rich"), description="rich vectors + keyword"),
-    Variant("composed", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed"),
+    Variant("audio_hybrid", keyword_mode="always", matrix=matrix_loader("audio"),
+            description="audio vectors + keyword"),
+    Variant("rich_hybrid", keyword_mode="always", matrix=matrix_loader("rich"),
+            description="rich vectors + keyword"),
+    Variant("composed", retrievers=_VECTOR, matrix=matrix_loader("composed"),
             description="vector only; visual caption, speech summary, audio notes, speech, on-screen text"),
-    Variant("composed_novis", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_novis"),
+    Variant("composed_novis", retrievers=_VECTOR, matrix=matrix_loader("composed_novis"),
             description="vector only; like composed without the visual caption"),
-    Variant("composed_hybrid", matrix=matrix_loader("composed"), description="composed vectors + keyword"),
-    Variant("composed_nosum", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_nosum"),
-            description="vector only; like composed without the speech summary"),
-    Variant("composed_nosum_hybrid", matrix=matrix_loader("composed_nosum"),
+    Variant("composed_hybrid", keyword_mode="always", matrix=matrix_loader("composed"),
+            description="composed vectors + keyword"),
+    Variant("composed_nosum", retrievers=_VECTOR, matrix=matrix_loader("composed_nosum"),
+            description="vector only; experiment copy of the default text (no speech summary)"),
+    Variant("composed_nosum_hybrid", keyword_mode="always", matrix=matrix_loader("composed_nosum"),
             description="composed_nosum vectors + keyword"),
-    Variant("composed_tr", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_tr"),
+    Variant("composed_tr", retrievers=_VECTOR, matrix=matrix_loader("composed_tr"),
             description="vector only; like composed, the speech summary is an English rendering "
                         "of non-English speech only"),
-    Variant("composed_tr_hybrid", matrix=matrix_loader("composed_tr"),
+    Variant("composed_tr_hybrid", keyword_mode="always", matrix=matrix_loader("composed_tr"),
             description="composed_tr vectors + keyword"),
 )}
 
-DEFAULT_VARIANTS = ("hybrid", "vector", "keyword", "hybrid_equal")   # the experiments are asked for
+DEFAULT_VARIANTS = ("default", "vector", "hybrid", "keyword", "hybrid_equal")   # the experiments are asked for
 
 
 @contextmanager
 def applied(searcher: Searcher, variant: Variant) -> Iterator[None]:
     """Searcher set up for `variant`, restored afterwards."""
-    saved = (searcher.weights, searcher.retrievers, searcher.matrix_override, searcher.reranker)
+    saved = (searcher.weights, searcher.retrievers, searcher.matrix_override, searcher.reranker,
+             searcher.keyword_mode)
     searcher.weights = {**saved[0], **(variant.weights or {})}
     searcher.retrievers = variant.retrievers
+    searcher.keyword_mode = variant.keyword_mode or saved[4]
     searcher.matrix_override = variant.matrix(searcher) if variant.matrix else None
     searcher.reranker = variant.rerank
     try:
         yield
     finally:
-        (searcher.weights, searcher.retrievers, searcher.matrix_override,
-         searcher.reranker) = saved
+        (searcher.weights, searcher.retrievers, searcher.matrix_override, searcher.reranker,
+         searcher.keyword_mode) = saved
 
 
 # --------------------------------------------------------------------------- measuring
