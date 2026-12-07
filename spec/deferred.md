@@ -15,7 +15,7 @@ All of these values were chosen on a small test library (a few dozen clips). The
 | `[duplicates] near_min_duration_ratio` | 0.5 | Only a guard against short-against-long pairs; not tuned. |
 | `[groups] min_group_size` | 3 | Smallest new group. |
 | `[groups] max_group_size` | 150 | A bigger group is split by its most common secondary subject. |
-| `groups.GENERIC`, `DECENT` (0.4), `GENERIC_RATIO` (0.5), position weights | | Constants in `groups.py`, chosen after one dry run on a small real library (about 150 videos). Check the generic set, how much weight makes a second subject count, and whether many singleton subjects leaving videos unsorted is acceptable (a synonym or broader-category step may be needed). |
+| `groups.GENERIC`, `DECENT` (0.4), `GENERIC_RATIO` (0.5), position weights | | Constants in `groups.py`, chosen after one dry run on a small real library (about 150 videos). Check the generic set, how much weight makes a second subject count, and the category map (`subjects.CATEGORIES`, built from the subjects of about 150 videos plus common sense): on that library the broad categories took the unsorted share from 62 of 155 to 7, but "man" became a large catch-all folder through the generic last-resort rule, and subjects outside the map (names of people, abstract words) stay unsorted. |
 
 Grouping now depends on the subjects stage: folder quality is only as good as the captioner's subject lists and the `subjects.SYNONYMS` table (one word per thing). Two-part split folders and the merge of same-key folders are untested at scale.
 

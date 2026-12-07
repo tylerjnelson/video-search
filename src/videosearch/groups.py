@@ -20,7 +20,10 @@ are "unsorted". Each regroup run does this, with nothing for the user to approve
    whose key is its primary subject (a two-part folder first, when the video has the second
    subject too). If there is none and at least `min_group_size` such videos exist, they form a
    new folder named after the subject. Else a video goes to a folder keyed by another of its
-   subjects with decent weight, else it is unsorted (or stays unsorted).
+   subjects with decent weight, else the folder of its primary's broad category
+   (`subjects.CATEGORIES`; created when `min_group_size` leftover videos share the category; it
+   keeps a video only while that video's own subject has no folder and too few peers), else any
+   folder keyed by a decent secondary subject (a generic one too), else it is unsorted.
 4. **Big folders.** A folder above `max_group_size` gives the members that share its most common
    secondary subject to a new folder "<key> <secondary>" (when both parts keep at least
    `min_group_size`); repeated while needed and possible. Locked members never move; a two-part
@@ -65,7 +68,7 @@ from typing import Callable
 
 from .config import FAILED_DIRNAME, Config
 from .fsutil import move_unique
-from .subjects import split_subjects
+from .subjects import CATEGORIES, category_of, split_subjects
 
 log = logging.getLogger(__name__)
 
@@ -257,6 +260,13 @@ def derive_keys(by_folder: dict[str, list[Vid]], forced: dict[str, Key]) -> dict
         counts = Counter(v.profile.primary for v in members if v.profile)
         if not counts:
             continue
+        for cat in CATEGORIES:                      # a folder named after a category, mostly of it
+            if _named_for(folder, (cat,)) and 2 * sum(
+                    n for s, n in counts.items() if category_of(s) == cat) >= sum(counts.values()):
+                keys[folder] = (cat,)
+                break
+        if folder in keys:
+            continue
         main = min(counts, key=lambda s: (-counts[s], s))
         key: Key = (main,)
         extra = sorted({s for v in members if v.profile for s in v.profile.weights
@@ -275,8 +285,20 @@ def _named_for(folder: str, key: Key) -> bool:
     return bool(base) and re.fullmatch(re.escape(base) + r"( \d+)?", folder.casefold()) is not None
 
 
-def _fits(key: Key, prof: Profile) -> bool:
-    return all(prof.has(s) for s in key)
+def _fits(key: Key, prof: Profile, category_ok: bool = False) -> bool:
+    """The folder's key is among the video's subjects, or (`category_ok`) it is the broad
+    category of the video's primary subject."""
+    if all(prof.has(s) for s in key):
+        return True
+    return category_ok and len(key) == 1 and category_of(prof.primary) == key[0]
+
+
+def _strength(members: list[Vid], key: Key) -> int:
+    """How many members have the key's subject (or, for a category folder, a subject of that
+    category) as primary."""
+    cat = key[0] in CATEGORIES and len(key) == 1
+    return sum(1 for v in members if v.profile and (
+        v.profile.primary == key[0] or (cat and category_of(v.profile.primary) == key[0])))
 
 
 def _target(prof: Profile, by_key: dict[Key, list[str]]) -> str | None:
@@ -299,8 +321,7 @@ def _assign(vids: list[Vid], label: dict[int, str], forced: dict[str, Key], p: P
             m = by_folder[f]
             if len(m) < p.min_size and not any(v.locked for v in m) and not _named_for(f, keys[f]):
                 del keys[f]                         # a small leftover folder of no clear subject
-        strength = {f: sum(1 for v in by_folder[f] if v.profile and v.profile.primary == k[0])
-                    for f, k in keys.items()}
+        strength = {f: _strength(by_folder[f], k) for f, k in keys.items()}
         by_key: dict[Key, list[str]] = {}
         for f, k in keys.items():
             by_key.setdefault(k, []).append(f)
@@ -308,9 +329,13 @@ def _assign(vids: list[Vid], label: dict[int, str], forced: dict[str, Key], p: P
             folders.sort(key=lambda f: (-strength[f], f))
         new = dict(label)
         pool: dict[str, list[Vid]] = {}
+        peers = Counter(v.profile.primary for v in movable)
         for v in movable:
             cur = label[v.id]
-            if cur and cur in keys and _fits(keys[cur], v.profile):
+            prim = v.profile.primary
+            # a category folder only keeps a video whose own subject has no folder and too few peers
+            alone = (prim,) not in by_key and peers[prim] < p.min_size
+            if cur and cur in keys and _fits(keys[cur], v.profile, alone):
                 canonical = by_key[keys[cur]][0]    # folders with the same key merge into one
                 if canonical != cur:
                     new[v.id] = canonical
@@ -334,12 +359,40 @@ def _assign(vids: list[Vid], label: dict[int, str], forced: dict[str, Key], p: P
             for v in members:
                 new[v.id] = name
                 placed.add(v.id)
+        fallback: dict[str, list[Vid]] = {}         # category -> videos without a folder so far
+        leftover: list[Vid] = []
         for members in pool.values():
             for v in members:
                 if v.id in placed:
                     continue
                 other = next((by_key[(s,)][0] for s in v.profile.others() if (s,) in by_key), "")
+                cat = category_of(v.profile.primary)
+                if not other and cat and (cat,) in by_key:
+                    other = by_key[(cat,)][0]
+                elif not other and cat:
+                    fallback.setdefault(cat, []).append(v)
                 new[v.id] = other
+                if not other:
+                    leftover.append(v)
+        for cat in sorted(fallback, key=lambda c: fallback[c][0].id):
+            members = fallback[cat]
+            base = sanitize_folder_name(cat)
+            if len(members) < p.min_size or not base:
+                continue
+            name = unique_folder_name(base, taken)
+            taken.add(name.casefold())
+            forced[name] = (cat,)
+            plan.created[name] = ("new", None)
+            by_key[(cat,)] = [name]
+            for v in members:
+                new[v.id] = name
+        for v in leftover:                          # last resort: any folder keyed by a counting subject,
+            if new[v.id] == "":                     # a generic one too ("man, hat" can sit in "man")
+                top = v.profile.weights[v.profile.primary]
+                rest = sorted((s for s in v.profile.weights if s != v.profile.primary
+                               and v.profile.weights[s] >= DECENT * top),
+                              key=lambda s: (-round(v.profile.weights[s], 9), s))
+                new[v.id] = next((by_key[(s,)][0] for s in rest if (s,) in by_key), "")
         if new == label:
             return
         label.update(new)

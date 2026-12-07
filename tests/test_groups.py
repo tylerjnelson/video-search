@@ -288,6 +288,66 @@ def test_failed_rename_changes_nothing(cfg, con, monkeypatch):
     assert all(p.is_file() for p in before) and move_log(con) == []
 
 
+# ------------------------------------------------------------------ broad categories
+
+def test_category_of():
+    from videosearch.subjects import category_of
+
+    assert category_of("penguin") == "animal" and category_of("tank") == "vehicle"
+    assert category_of("police car") == "vehicle"                   # by the last word
+    assert category_of("video game") == "video game" and category_of("minecraft") == "video game"
+    assert category_of("zorblat") is None and category_of("") is None
+
+
+def test_one_off_subjects_share_a_category_folder(cfg, con):
+    ids = [add(con, cfg, "_unsorted", s) for s in ("penguin, snow", "frog", "pigeon")]
+    other = add(con, cfg, "_unsorted", "tractor, field")
+    r = groups.update(cfg, con)
+    assert {folder_of(con, cfg, v) for v in ids} == {"animal"} and r.new_group_list == [{"name": "animal", "size": 3}]
+    assert folder_of(con, cfg, other) == "_unsorted"                  # one vehicle is not a folder
+    assert groups.update(cfg, con).moved == 0                          # stable
+
+
+def test_a_specific_folder_wins_over_the_category(cfg, con):
+    seed(con, cfg, "cat", "cat")
+    cat = add(con, cfg, "_unsorted", "cat")
+    odd = [add(con, cfg, "_unsorted", s) for s in ("frog", "pigeon", "penguin")]
+    groups.update(cfg, con)
+    assert folder_of(con, cfg, cat) == "cat" and {folder_of(con, cfg, v) for v in odd} == {"animal"}
+
+
+def test_a_subject_with_enough_videos_leaves_the_category_folder(cfg, con):
+    odd = [add(con, cfg, "_unsorted", s) for s in ("frog", "pigeon", "penguin")]
+    groups.update(cfg, con)
+    assert {folder_of(con, cfg, v) for v in odd} == {"animal"}
+    more = [add(con, cfg, "_unsorted", "penguin") for _ in range(2)]
+    r = groups.update(cfg, con)
+    penguins = [odd[2]] + more
+    assert {folder_of(con, cfg, v) for v in penguins} == {"penguin"}
+    assert folder_of(con, cfg, odd[0]) == "animal" and folder_of(con, cfg, odd[1]) == "animal"
+    assert groups.update(cfg, con).moved == 0 and r.new_group_list == [{"name": "penguin", "size": 3}]
+
+
+def test_specific_game_is_its_own_folder_when_there_are_enough_else_video_game(cfg, con):
+    seed(con, cfg, "video game", "video game")
+    one = add(con, cfg, "_unsorted", "video game, minecraft")
+    groups.update(cfg, con)
+    assert folder_of(con, cfg, one) == "video game"
+    extra = [add(con, cfg, "_unsorted", "minecraft") for _ in range(2)]
+    groups.update(cfg, con)
+    assert {folder_of(con, cfg, v) for v in [one] + extra} == {"minecraft"}
+    assert groups.update(cfg, con).moved == 0
+
+
+def test_last_resort_is_a_generic_secondary_folder(cfg, con):
+    seed(con, cfg, "man", "man")
+    v = add(con, cfg, "_unsorted", "hat, man")                         # hat is the primary, one of a kind
+    other = add(con, cfg, "_unsorted", "zorblat, quux")
+    groups.update(cfg, con)
+    assert folder_of(con, cfg, v) == "man" and folder_of(con, cfg, other) == "_unsorted"
+    assert groups.update(cfg, con).moved == 0
+
+
 # ------------------------------------------------------------------ big groups
 
 def test_group_above_the_maximum_is_split_by_the_common_secondary_subject(cfg, con):

@@ -32,6 +32,74 @@ SYNONYMS = {
     "gaming": "video game",
 }
 
+# Broad categories: category -> the specific subjects that belong to it. Used by the grouping
+# (groups.py) as a fallback folder when a specific subject has too few videos for its own folder.
+# Plain data: add a subject to a tuple (canonical spelling, singular) or add a category. A
+# category name is itself a subject ("video game", "person"). A subject can be in one category.
+CATEGORIES: dict[str, tuple[str, ...]] = {
+    "animal": (
+        "cat", "dog", "bird", "fish", "frog", "rabbit", "pigeon", "seagull", "penguin", "parrot",
+        "owl", "eagle", "duck", "chicken", "horse", "cow", "pig", "sheep", "goat", "mouse", "hamster",
+        "guinea pig", "squirrel", "monkey", "bear", "lion", "tiger", "wolf", "fox", "deer",
+        "elephant", "snake", "turtle", "lizard", "shark", "whale", "dolphin", "caracal", "kitten",
+        "butterfly", "bee", "spider", "insect", "crab", "octopus", "otter", "raccoon", "hedgehog",
+    ),
+    "vehicle": (
+        "car", "truck", "bus", "van", "taxi", "plane", "airplane", "helicopter", "jet", "train",
+        "boat", "ship", "submarine", "motorcycle", "bicycle", "scooter", "tank", "tractor", "rocket",
+        "spaceship", "wheelchair", "skateboard",
+    ),
+    "video game": (
+        "minecraft", "fortnite", "roblox", "pokemon", "zelda", "mario", "sonic", "tetris",
+        "smithing stone", "enemy", "boss", "game character", "player", "controller",
+    ),
+    "person": (
+        "man", "woman", "child", "boy", "girl", "baby", "student", "teacher", "peasant", "police",
+        "security guard", "soldier", "army", "singer", "chef", "doctor", "nurse",
+        "athlete", "crowd", "group of person",
+    ),
+    "food": (
+        "pizza", "burger", "cake", "bread", "pasta", "sushi", "fruit", "apple", "banana", "orange",
+        "vegetable", "nut", "soup", "salad", "egg", "cheese", "meat", "rice", "noodle", "cookie",
+        "ice cream", "chocolate", "candy", "fries", "sandwich", "coffee", "tea", "milk", "drink",
+    ),
+    "kitchenware": (
+        "mug", "cup", "glass", "bowl", "plate", "bottle", "pan", "pot", "kettle", "knife", "fork",
+        "spoon", "wine glass",
+    ),
+    "weapon": ("gun", "sword", "rifle", "pistol", "bow", "bomb", "missile"),
+    "music": (
+        "guitar", "piano", "drum", "violin", "tuba", "trumpet", "saxophone", "instrument", "band",
+        "concert", "song",
+    ),
+    "sport": (
+        "basketball", "football", "soccer", "tennis", "baseball", "golf", "boxing", "wrestling",
+        "swimming", "skiing", "surfing", "gym", "workout", "race",
+    ),
+    "dance": ("dance", "dancer", "dancing", "choreography"),
+    "clothing": ("jacket", "hat", "costume", "shirt", "dress", "shoe", "mask", "helmet", "coat", "glove"),
+    "furniture": ("table", "chair", "couch", "bed", "lamp", "desk", "shelf", "bookshelf", "sofa"),
+    "robot": ("gundam", "mecha", "android", "drone"),
+    "plant": ("tree", "flower", "grass", "bush", "cactus", "leaf", "forest", "garden"),
+    "building": ("house", "village", "castle", "bridge", "tower", "church", "city", "street", "building", "door", "window"),
+}
+_CATEGORY_OF = {s: c for c, subs in CATEGORIES.items() for s in subs}
+
+
+def category_of(subject: str) -> str | None:
+    """The broad category of a canonical subject: the category itself for a category name, the
+    mapped one for a listed subject, else the category of its last word ("police car" -> vehicle),
+    else None."""
+    if subject in CATEGORIES:
+        return subject
+    if subject in _CATEGORY_OF:
+        return _CATEGORY_OF[subject]
+    words = subject.split()
+    if len(words) > 1:
+        return _CATEGORY_OF.get(words[-1])
+    return None
+
+
 # Plural forms that the suffix rules would get wrong.
 IRREGULAR = {
     "men": "man", "women": "woman", "children": "child", "people": "person", "mice": "mouse",
