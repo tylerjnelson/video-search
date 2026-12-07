@@ -8,6 +8,8 @@
 <meta name="theme-color" content="#2563eb">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -36,6 +38,11 @@
       <button type="submit" class="primary">Search</button>
     </form>
     <p id="search-info" class="muted" role="status"></p>
+    <p id="search-actions" class="actions small" hidden>
+      <a id="export-playlist" href="/api/playlist.m3u" download>Export playlist</a>
+      <button type="button" id="open-playlist" class="link">Open as playlist</button>
+      <span id="playlist-msg" class="msg" role="status"></span>
+    </p>
     <div id="results"></div>
   </section>
 

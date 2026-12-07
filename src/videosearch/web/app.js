@@ -325,15 +325,27 @@
     $("count").value = ["10", "20", "50"].indexOf(p.n) >= 0 ? p.n : "20";
   }
 
+  var playlistQuery = "";
+
+  function openPlaylist() {
+    var msg = $("playlist-msg");
+    setMsg(msg, "Opening…");
+    post("/api/playlist/open?" + playlistQuery).then(function () {
+      setMsg(msg, "Opened in the player.", "ok");
+    }, function (e) { setMsg(msg, "Could not open the playlist: " + e.message, "err"); });
+  }
+
   function runSearch(force) {
     var p = currentParams();
     var key = [p.q, p.lang, p.n, p.all].join("\u0000");
     if (!force && key === lastKey) return;
     lastKey = key;
     var info = $("search-info"), out = $("results");
+    var actions = $("search-actions");
     if (!p.q.trim()) {
       searchSeq++;
       info.textContent = "";
+      actions.hidden = true;
       clear(out);
       return;
     }
@@ -342,6 +354,9 @@
     var qs = new URLSearchParams({ q: p.q, n: p.n });
     if (p.lang) qs.set("lang", p.lang);
     if (p.all) qs.set("all", "1");
+    playlistQuery = qs.toString();
+    actions.hidden = true;
+    setMsg($("playlist-msg"), "");
     api("/api/search?" + qs.toString()).then(function (data) {
       if (seq !== searchSeq) return;
       if (activePreview) activePreview.stop();
@@ -352,6 +367,8 @@
           Math.round((data.timings_ms && data.timings_ms.total) || 0) + " ms (" + data.device + ")"
         : (p.all || !data.hidden ? "No matches." : "No good matches.");
       res.forEach(function (r) { out.appendChild(renderResult(r)); });
+      actions.hidden = !res.length;
+      $("export-playlist").href = "/api/playlist.m3u?" + playlistQuery;
       if (!p.all && data.hidden) {
         out.appendChild(h("p", { class: "empty" },
           res.length ? "Weaker matches are hidden. " : "Nothing matched well. ",
@@ -714,6 +731,7 @@
     window.addEventListener("popstate", route);
     $("search-form").addEventListener("submit", submitSearch);
     $("lang").addEventListener("change", function () { if ($("q").value.trim()) $("search-form").requestSubmit(); });
+    $("open-playlist").addEventListener("click", openPlaylist);
     $("count").addEventListener("change", function () { if ($("q").value.trim()) $("search-form").requestSubmit(); });
 
     $("ingest-form").addEventListener("submit", function (ev) {

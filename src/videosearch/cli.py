@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from . import __version__, db
 from .config import Config, ConfigError, ensure_folders, load_config
@@ -416,6 +417,16 @@ def cmd_search(args: argparse.Namespace) -> int:
     searcher = Searcher.from_config(cfg, device="cpu" if args.cpu else "cuda")
     results = searcher.search(args.query, limit=args.limit, lang=args.lang, all_matches=args.all)
     timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
+    if args.m3u:
+        from . import playlist
+        con = db.connect(cfg.folders.db_path)
+        try:
+            text = playlist.build_m3u(results, con)
+        finally:
+            con.close()
+        playlist.write_m3u(Path(args.m3u), text)
+        print(f"wrote {args.m3u} ({sum(1 for l in text.splitlines() if l.startswith('#EXTINF'))} video(s))")
+        return 0
     if args.json:
         print(json.dumps({"query": args.query, "lang": args.lang, "device": searcher.device,
                           "timings_ms": timings, "all": args.all, "hidden": searcher.hidden,
@@ -653,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     sea.add_argument("--all", action="store_true", help="also show weak matches (no relevance cutoff)")
     sea.add_argument("--cpu", action="store_true", help="embed the query on the CPU")
     sea.add_argument("--json", action="store_true", help="print results as JSON")
+    sea.add_argument("--m3u", metavar="FILE", help="write the results as an extended M3U playlist (UTF-8, Windows paths)")
     sea.set_defaults(func=cmd_search)
 
     evl = sub.add_parser("eval", help="measure search quality on a file of queries with known answers")
