@@ -6,7 +6,7 @@ Local semantic search over a video library. Videos are split into clips, and eac
 
 ## Planned stack
 - WSL2 (Ubuntu) + CUDA, Python, FFmpeg
-- faster-whisper (speech), PaddleOCR (on-screen text), Qwen3-VL-Embedding-2B (fused clip embeddings)
+- faster-whisper (speech), RapidOCR with PP-OCR models (on-screen text), Qwen3-VL-2B-Instruct (visual captions), Qwen3-VL-Embedding-2B (fused clip embeddings)
 - SQLite + FTS5 + sqlite-vec for hybrid keyword/vector search
 - FastAPI service with a browser UI on the Windows side
 

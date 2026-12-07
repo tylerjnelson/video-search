@@ -26,7 +26,7 @@ A query should be able to match any of these:
 
 ## 2. Key design decisions
 
-1. **Embed clips with their speech and on-screen text in one pass.** Qwen3-VL-Embedding takes each clip's video frames plus its transcript and OCR text as one interleaved input and returns one vector. This replaces the earlier draft's VLM-caption and LLM-fusion steps.
+1. **Embed clips with their speech and on-screen text in one pass.** Qwen3-VL-Embedding takes each clip's video frames plus its transcript and OCR text as one interleaved input and returns one vector. This replaces the earlier draft's LLM-fusion step.
 2. **Use hybrid retrieval, not a single vector index.** Combine vector search with an FTS5 keyword search, merge with reciprocal rank fusion (RRF), and optionally rerank the top results.
 3. **Store raw extractions on disk.** Save transcripts, OCR text and clip boundaries as JSON per video. Switching models then only requires re-embedding.
 4. **Load one model at a time during ingestion.** Each stage runs over a batch, then unloads its model. This keeps peak VRAM within a 16 GB budget.
@@ -34,6 +34,7 @@ A query should be able to match any of these:
 6. **One long-running local service owns the database and the GPU.** It serves the web UI and search API, runs an ingest job queue, and launches Windows programs (Media Player, VLC, Explorer) through WSL interop.
 7. **Videos stay on the Windows drive; the index stays in WSL.** Files remain visible and playable in Explorer. SQLite is kept off `/mnt/c`, where it has locking and speed problems.
 8. **Detect language per video**, for both speech and on-screen text, and store it.
+9. **Write a short visual caption per clip at ingest** (Qwen3-VL-2B-Instruct). The caption feeds keyword search, the optional text-only reranker and the results page. It is not part of the embedding input by default, so captions can be skipped and back-filled without re-embedding. Phase 0: without captions a text-only reranker ranked the right clip first for 2 of 10 visual queries; with captions, 10 of 10.
 
 ## 3. Target environment
 
@@ -52,11 +53,12 @@ Laptop GPUs may slow down under sustained load. Plan for large ingestion runs to
 |---|---|---|---|---|
 | Decode / frames / audio | FFmpeg | LGPL/GPL | — | |
 | Shot detection | PySceneDetect (`AdaptiveDetector`) | BSD-3 | CPU | TransNetV2 if cuts are poor; skipped for short files |
-| Speech-to-text + spoken language ID | faster-whisper `large-v3-turbo` | MIT | 2–4 GB | WhisperX for word timestamps / speaker labels |
-| OCR | PaddleOCR PP-OCRv5 (run on CPU) | Apache-2.0 | 0 (CPU) | RapidOCR (ONNX) if Paddle is hard to install |
-| Text language ID | `lingua-py` on OCR text | Apache-2.0 | CPU | fastText `lid.176` is faster but its model is CC-BY-SA, so it is excluded |
-| **Clip embedding** | **Qwen3-VL-Embedding-2B** (2048-d) | Apache-2.0 | ~4.5 GB + 2–6 GB for frames | 8B does not fit at bf16; only revisit with 8-bit quant |
-| Reranker (query time) | Qwen3-VL-Reranker (2B) | Apache-2.0 | ~5 GB | Off by default; keep only if eval shows gain |
+| Speech-to-text + spoken language ID | faster-whisper `large-v3-turbo` | MIT | 2.2 GB (measured) | WhisperX for word timestamps / speaker labels |
+| OCR | RapidOCR (ONNX Runtime) with PP-OCRv6 small models, on CPU | Apache-2.0 | 0 (CPU) | PaddleOCR mobile models (Phase 0: PaddlePaddle 3.3 oneDNN crash, server models 10× slower) |
+| Text language ID | `lingua-py` on OCR text (script routing; language only above a length/confidence floor) | Apache-2.0 | CPU | fastText `lid.176` is faster but its model is CC-BY-SA, so it is excluded |
+| Visual captions | Qwen3-VL-2B-Instruct (8 frames, ≤ 120 tokens, greedy) | Apache-2.0 | 4.0 GB weights, 4.4 GB peak (measured) | ~2.5 s per clip (measured); skippable at ingest and back-filled later |
+| **Clip embedding** | **Qwen3-VL-Embedding-2B** (2048-d) | Apache-2.0 | 4.0 GB weights; 5.2 GB peak at 32 frames (measured) | 8B does not fit at bf16; only revisit with 8-bit quant |
+| Reranker (query time) | Qwen3-VL-Reranker (2B) | Apache-2.0 | 4.0 GB weights; both models loaded ≈ 8 GB, 8.6 GB peak (measured) | Off by default; keep only if eval shows gain. Text-only mode needs captions to judge visual queries. Phase 0: text-only candidates (transcript + OCR) cost ~33 ms each (top 50 ≈ 1.6 s); frames + text cost ~0.6 s each (top 50 ≈ 31 s), too slow for interactive use. Loads in ~3 s from cache |
 | Audio-event embedding (optional) | Ovis-Omni-Embedding-3B | Apache-2.0 | ~7 GB + activations | Phase 4 only; joint video+audio input not clearly documented |
 | Metadata + keyword search | SQLite + FTS5 | Public domain | CPU | |
 | Vector search | sqlite-vec for storage; vectors also held in RAM as a matrix for queries | Apache/MIT | CPU | FAISS `IndexFlatIP`/HNSW if >~1M clips or too slow |
@@ -67,10 +69,16 @@ Laptop GPUs may slow down under sustained load. Plan for large ingestion runs to
 - **Clipstral (Mistral Multimodal Embed):** no audio, OCR is out of scope, and it takes one modality per pass. It is still a good visual-only fallback.
 - **Jina v5-omni:** non-commercial license and weak video retrieval.
 - **Twelve Labs Marengo:** API only.
-- **VLM caption + LLM fusion (earlier draft):** slow ingestion; only reconsider if eval shows gaps.
+- **LLM fusion (earlier draft):** slow ingestion and not needed, since the embedding model fuses frames and text itself. (VLM captions came back as a separate stage after Phase 0; see decision 9.)
 - **Native Windows app / tray app:** not needed; the browser page covers all controls. Revisit only if the browser flow feels lacking.
 
-VRAM figures are estimates from parameter counts. Phase 0 measures the real values.
+VRAM figures marked "measured" come from Phase 0; the rest are estimates from parameter counts.
+
+**Embedding input limits (Phase 0):**
+- The input-length cap (8,192 tokens) binds long before VRAM does. A frame at 768 px on the long side costs ~170 tokens (the model merges frame pairs). 32 frames ≈ 5.8k tokens; 64 frames ≈ 10.7k tokens, which overflows.
+- Frame size is set at extraction time by FFmpeg. With transformers 5 the processor does not apply the per-frame pixel cap, so the extracted size is what the model sees.
+- The reference helper pads short clips to its frame count by repeating the last frame, so the frame count is set per clip (at most the frames available, rounded down to an even number).
+- Throughput: 16 frames + text ≈ 0.8 s per clip, 32 frames ≈ 1.5 s (GPU, bf16, SDPA attention).
 
 ## 5. Architecture
 
@@ -95,10 +103,11 @@ video file
  ├─ ffprobe ───────► duration, fps, resolution, codecs
  ├─ segment ───────► whole file = 1 clip if ≤ 60 s; else PySceneDetect shots ─► merge/split
  ├─ ffmpeg ────────► 16 kHz mono WAV ─► faster-whisper ─► spoken language + timestamped transcript
- ├─ ffmpeg ────────► keyframes (2–4 per clip) ─► PaddleOCR ─► deduped OCR text ─► text language
- └─ ffmpeg ────────► frames @1–2 fps, max 32/clip, capped pixels
-                         │
-                         ▼
+ ├─ ffmpeg ────────► keyframes (2–4 per clip) ─► RapidOCR ─► deduped OCR text ─► text language
+ └─ ffmpeg ────────► frames @2 fps, max 32/clip, long side ≤ 768 px
+                       ├─ 8 of them ─► Qwen3-VL-2B-Instruct ─► visual caption (skippable, back-filled later)
+                       │
+                       ▼
      Qwen3-VL-Embedding-2B( frames + "Speech: … \n On-screen text: …" )
                          │
                          ▼
@@ -109,7 +118,7 @@ video file
 QUERY (online, no LLM)
 query text
  ├─ Qwen3-VL-Embedding-2B (query instruction) ─► vector kNN over in-RAM matrix (top 100)
- ├─ FTS5 BM25 over transcript + OCR            ─► keyword hits (top 100)
+ ├─ FTS5 BM25 over transcript + OCR + caption  ─► keyword hits (top 100)
  └─ [Phase 4] Ovis text embedding ─► audio kNN (top 100)
         ▼
  RRF merge ─► [optional] reranker on top 50 ─► group by video
@@ -135,6 +144,7 @@ The real paths live in `config.toml`, which is git-ignored. `config.example.toml
   - an optional **Windows Task Scheduler** job running `wsl.exe -d Ubuntu -- videosearch ingest` (e.g. nightly, only on AC power). Task Scheduler is used rather than a timer inside WSL because it can start WSL when nothing is running.
   - a CLI command
 - **Batches:** each run takes a limit, either a number of files (`--limit 500`) or a time budget (`--until 07:00`), and stops cleanly at the end of the current file. The UI exposes the same options. A large first import is then a series of runs. Within a batch, each stage runs over all files before its model unloads, so model loading is paid once per batch rather than once per file.
+- **Captions can be deferred.** `--skip-captions` gets a large import indexed faster (roughly half the GPU time per clip); `videosearch caption` back-fills missing captions later. Captions are not embedded, so back-filling never forces a re-embed.
 - **Pause / resume:** stopping a run never leaves half-written state. Per-stage `done` markers let the next run continue where the last stopped.
 - **No live folder watching.** inotify does not see changes made from Windows on `/mnt/c`, so the service scans the inbox when triggered (and optionally every N minutes while running).
 - **Partial copies are skipped.** A file is ready once its size and mtime have not changed for ~2 minutes.
@@ -153,17 +163,21 @@ The real paths live in `config.toml`, which is git-ignored. `config.example.toml
 
 ### Languages
 - **Speech:** faster-whisper detects the language per file. For files with mixed languages, detection runs per segment and each video stores its main language plus any others found.
-- **On-screen text:** PP-OCRv5's default model covers English, Chinese and Japanese. A text language-ID step runs on the OCR output. If it reports a script the default model handles poorly (e.g. Cyrillic, Arabic, Korean, Devanagari), OCR re-runs on that file with the matching PaddleOCR language model.
+  - **No VAD filter on short files.** Phase 0 showed Silero VAD drops sung vocals entirely (a song with clear lyrics produced no transcript) and trims short exclamations. Audio is passed to Whisper as a NumPy array from the FFmpeg WAV.
+  - **Hallucination guard instead.** Without VAD, Whisper emits stock phrases ("Thank you.") on silence and noise, but with low language confidence (~0.3, against ≥ 0.87 on every real sample). A transcript is discarded and the language stored as "unknown" when language probability is below ~0.5, or when the whole transcript is a known stock phrase.
+  - Filenames are indexed too; they often carry the key words when speech is misheard.
+- **On-screen text:** the default PP-OCR model covers English, Chinese and Japanese. A text language-ID step runs on the OCR output. If it reports a script the default model handles poorly (e.g. Cyrillic, Arabic, Korean, Devanagari), OCR re-runs on that file with the matching language model (RapidOCR ships these).
+  - lingua-py always gets the **script** right, which is all the re-run decision needs. On short Latin-script strings it is unreliable (a two-word caption scored 0.21; a platform watermark with a user handle was labelled Shona at 0.71). Watermark/handle lines are dropped first, and a text language is stored only above a minimum length and confidence; otherwise "unknown".
 - **Search:** Qwen3-VL-Embedding is multilingual, so English queries can match other-language content through the vector path. FTS5 uses `unicode61 remove_diacritics 2`, plus a second `trigram` index so CJK text, which has no spaces, is still keyword-searchable.
 - **UI:** results show detected languages, and a filter limits results by language.
 
 ### Search
-- **Fast path:** the service keeps the embedding model loaded (~4.5 GB VRAM) and all clip vectors in RAM (float16; ~4 KB per clip, so 100k clips ≈ 400 MB). Target latency is under ~0.5 s per query without the reranker.
-- **Idle unload:** the model unloads after ~15 idle minutes (configurable, or never) and reloads in ~10–20 s on the next query.
-- **During an ingest run,** queries embed on CPU (~1–2 s) instead of competing for the GPU.
+- **Fast path:** the service keeps the embedding model loaded (~4 GB VRAM) and all clip vectors in RAM (float16; ~4 KB per clip, so 100k clips ≈ 400 MB). A warm text query embeds in ~25 ms on GPU, so end-to-end latency is dominated by search and page rendering.
+- **Idle unload:** the model unloads after ~15 idle minutes (configurable, or never) and reloads in ~5 s on the next query (measured).
+- **During an ingest run,** queries embed on CPU (~0.25 s warm in fp32, ~1 s for the first; ~8 GB RAM) instead of competing for the GPU.
 
 ### Results page
-- Top ~20 matches, best first. Each shows a thumbnail, file name, matched time range, and a snippet of transcript/OCR text with the query terms highlighted.
+- Top ~20 matches, best first. Each shows a thumbnail, file name, matched time range, the clip's visual caption, and a snippet of transcript/OCR text with the query terms highlighted.
 - Results are grouped by video ("+2 more matches in this video"). For short clips this is usually one match per file.
 - Hover or click plays an in-page preview from the matched time (browser-playable formats only: MP4/H.264, WebM).
 - Buttons per result:
@@ -207,14 +221,15 @@ video-search/
       clips.json             # boundaries
       transcript.json        # whisper segments + words + language
       ocr.json               # per keyframe + language
+      captions.json          # visual caption per clip + model
       thumbs/<clip_id>.jpg
     logs/
 ```
 
 **SQLite tables (draft):**
 - `videos(id, sha256, path, size, mtime, duration, fps, width, height, codec, speech_lang, speech_lang_prob, text_lang, ingested_at, pipeline_version, status, duplicate_of)`
-- `clips(id, video_id, start_s, end_s, transcript, ocr_text, thumb_path)`
-- `clips_fts` (FTS5 `unicode61` over `transcript`, `ocr_text`, file name) and `clips_fts_tri` (FTS5 `trigram`)
+- `clips(id, video_id, start_s, end_s, transcript, ocr_text, caption, thumb_path)`
+- `clips_fts` (FTS5 `unicode61` over `transcript`, `ocr_text`, `caption`, file name) and `clips_fts_tri` (FTS5 `trigram`)
 - `clip_vec(clip_id, embedding float[2048])` (sqlite-vec)
 - `audio_vec(...)` (Phase 4)
 - `jobs(id, kind, started_at, finished_at, status, limit, counts, error)`
@@ -226,7 +241,7 @@ video-search/
 
 ### Phase 0: Environment and feasibility (no app code)
 - Set up WSL2 Ubuntu with CUDA. Use a Python 3.11/3.12 venv (uv). Install FFmpeg.
-- Load each model alone and record peak VRAM and throughput on a small sample set (short clips plus one longer video): Whisper, PaddleOCR (CPU), Qwen3-VL-Embedding-2B, the reranker, and Ovis.
+- Load each model alone and record peak VRAM and throughput on a small sample set (short clips plus one longer video): Whisper, OCR (CPU), Qwen3-VL-Embedding-2B, the reranker, and Ovis.
 - Confirm Qwen3-VL-Embedding's interleaved video+text input works as documented. Find the frame/pixel limits that stay under ~12 GB.
 - Measure query-embedding latency on GPU (warm), on CPU, and cold model load time.
 - Language: test Whisper language ID on short clips (it is less reliable under ~5 s of speech), and OCR on non-English and stylized caption text. Check `lingua-py` accuracy on short OCR strings.
@@ -236,7 +251,7 @@ video-search/
 - **Exit criteria:** every model runs, the VRAM/latency table has measured numbers, no OOM at the chosen frame caps, and all three Windows launch actions work from WSL.
 
 ### Phase 1: Extraction pipeline
-- Inbox scan with stable-file check, hashing, duplicate detection, probing, segmentation, Whisper (with language ID), OCR (with language ID and re-run), JSON sidecars, and moving files to `library\` or `_failed\`.
+- Inbox scan with stable-file check, hashing, duplicate detection, probing, segmentation, Whisper (with language ID), OCR (with language ID and re-run), visual captions, JSON sidecars, and moving files to `library\` or `_failed\`.
 - Batch limits (count / time budget), resumable and idempotent, with a per-stage `done` marker.
 - **Exit criteria:** ~20 sample files (including a duplicate and a non-English one) dropped in the inbox produce correct clips, transcripts and languages with accurate timestamps, end up in `library\`, and a re-run does nothing.
 
@@ -253,6 +268,7 @@ video-search/
 - Metrics: Recall@5, Recall@10 and MRR, overall and per query type.
 - Experiments:
   - fused vs. frames-only embedding
+  - caption added to the embedding text or not
   - RRF weights
   - reranker on/off
   - frame caps
@@ -276,7 +292,7 @@ video-search/
 | Qwen3-VL-Embedding frame memory on 16 GB | Cap frames/pixels; measure in Phase 0 |
 | Fused text may dominate the visual signal (or vice versa) | Eval fused vs. frames-only; keep both vectors if needed |
 | Long transcripts per clip exceed useful input length | 60 s clip cap; truncate to the first N tokens |
-| PaddleOCR install friction in WSL | RapidOCR fallback; run OCR on CPU |
+| OCR speed on CPU for a large library | PP-OCRv6 small via RapidOCR: ~0.5 s per frame (Phase 0); skip OCR on frames identical to the previous keyframe |
 | Stylized caption text (heavy fonts, outlines, emoji) hurts OCR | The embedding model also reads text from frames; check OCR quality in Phase 0 |
 | Language ID unreliable on very short or music-only audio | Low-confidence results are stored as "unknown"; fall back to text language |
 | Initial ingest of a large library takes days | Batch limits, time budgets, resumable stages; measure per-file cost in Phase 0 |
@@ -306,7 +322,8 @@ video-search/
 - Jina v5-omni (rejected, license): https://jina.ai/news/jina-embeddings-v5-omni-multimodal-embeddings-for-text-image-audio-and-video/
 - Video embedding landscape: https://mixpeek.com/guides/video-embedding-models
 - faster-whisper: https://github.com/SYSTRAN/faster-whisper
-- PaddleOCR: https://github.com/PaddlePaddle/PaddleOCR
+- RapidOCR: https://github.com/RapidAI/RapidOCR
+- PaddleOCR (models): https://github.com/PaddlePaddle/PaddleOCR
 - PySceneDetect: https://github.com/Breakthrough/PySceneDetect
 - sqlite-vec: https://github.com/asg017/sqlite-vec
 - SQLite FTS5 tokenizers: https://www.sqlite.org/fts5.html#tokenizers
