@@ -111,7 +111,7 @@ class JobManager:
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None,
               skip_captions: bool = False) -> dict:
-        """Start `kind` ("ingest", "embed" or "caption"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "embed", "caption" or "audio"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
@@ -220,7 +220,7 @@ class IngestOptions(_Options):
 
 
 class BackfillOptions(_Options):
-    stage: Literal["embed", "caption"]
+    stage: Literal["embed", "caption", "audio"]
 
 
 # --------------------------------------------------------------------------- app

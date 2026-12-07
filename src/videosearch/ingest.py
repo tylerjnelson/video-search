@@ -32,7 +32,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import caption, db, embed, frames, ocr, segment, transcribe
+from . import audio, caption, db, embed, frames, ocr, segment, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -72,7 +72,9 @@ class Stage:
     name: str = ""
     version: str = "1"
     optional: bool = False  # can be skipped at ingest and back-filled later
-    backfillable: bool = False  # required stages that can still be back-filled (embed)
+    backfillable: bool = False  # required stages that can still be back-filled (embed, audio)
+    # False: not part of `pipeline_version` (nothing downstream depends on the output)
+    in_version: bool = True
     # Stages whose output this one builds on; redoing any of them redoes this stage.
     # None means every earlier stage.
     needs: tuple[str, ...] | None = None
@@ -287,6 +289,52 @@ class EmbedStage(Stage):
         log.debug("embed %s: %d clip(s)", video.path.name, len(rows))
 
 
+class AudioStage(Stage):
+    """Audio notes per clip (language, speech rate, loudness, sound tags); writes `audio.json`.
+
+    Cheap and nothing depends on it yet: it is not part of `pipeline_version`, and no other
+    stage lists it in `needs`, so redoing it never redoes embeddings or captions. Back-fill
+    with `videosearch audio`.
+    """
+
+    name = "audio"
+    version = "1"
+    backfillable = True
+    in_version = False
+    needs = ("probe", "transcribe", "segment")
+
+    def __init__(self, tagger_factory=None):
+        self._factory = tagger_factory
+        self.tagger = None
+
+    def load(self) -> None:
+        self.tagger = (self._factory or audio.load_tagger)()
+
+    def unload(self) -> None:
+        self.tagger = None
+        _free_gpu()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        row = con.execute("SELECT acodec, speech_lang FROM videos WHERE id=?", (video.id,)).fetchone()
+        transcript_path = video.sidecars / "transcript.json"
+        transcript = read_json(transcript_path) if transcript_path.exists() else {}
+        samples = transcribe.extract_audio(video.path) if row["acodec"] else None
+        clips = {}
+        for idx, start, end in _clips(con, video.id):
+            part = None
+            if samples is not None:
+                sr = audio.SAMPLE_RATE
+                part = samples[int(start * sr):int(end * sr)]
+            clips[str(idx)] = audio.analyse_clip(self.tagger, part, transcript, row["speech_lang"],
+                                                 start, end)
+        write_json(video.sidecars / "audio.json", {
+            "version": self.version, "tagger": audio.TAGGER_MODEL, "no_audio": samples is None,
+            "speech_lang": row["speech_lang"], "tag_threshold": audio.TAG_THRESHOLD,
+            "clips": clips,
+        })
+        log.debug("audio %s: %d clip(s)", video.path.name, len(clips))
+
+
 class CaptionStage(Stage):
     """Visual caption per clip; writes `captions.json` and `clips.caption`."""
 
@@ -327,11 +375,11 @@ def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
     # OCR, thumbnails, embeddings and captions work per clip, so they run after segmentation.
     return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage(), ThumbStage(),
-            EmbedStage(), CaptionStage()]
+            AudioStage(), EmbedStage(), CaptionStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
-    spec = ";".join(f"{s.name}={s.version}" for s in stages if not s.optional)
+    spec = ";".join(f"{s.name}={s.version}" for s in stages if s.in_version and not s.optional)
     return hashlib.sha256(spec.encode()).hexdigest()[:12]
 
 

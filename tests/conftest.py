@@ -83,9 +83,12 @@ class FakeCaptioner:
     def __init__(self, text="A red square on a plain background."):
         self.text = text
         self.calls = []  # (number of frames, fps) per clip
+        self.prompts = []  # (prompt, max_new_tokens) of calls that set their own
 
-    def caption(self, images, fps):
+    def caption(self, images, fps, prompt=None, max_new_tokens=None):
         self.calls.append((len(images), fps))
+        if prompt is not None or max_new_tokens is not None:
+            self.prompts.append((prompt, max_new_tokens))
         return self.text
 
 
@@ -131,4 +134,24 @@ def fake_embedder(monkeypatch):
     """Default stages get a fake embedding model; tests can inspect its calls."""
     fake = FakeEmbedder()
     monkeypatch.setattr("videosearch.embed.load_model", lambda device="cuda": fake)
+    return fake
+
+
+class FakeTagger:
+    """Stands in for the AudioSet tagger: returns the same raw label probabilities for every clip."""
+
+    def __init__(self, raw=None):
+        self.raw = {"Speech": 0.9, "Laughter": 0.6, "Music": 0.1} if raw is None else raw
+        self.calls = []  # number of samples per call
+
+    def tag(self, audio):
+        self.calls.append(len(audio))
+        return dict(self.raw)
+
+
+@pytest.fixture(autouse=True)
+def fake_tagger(monkeypatch):
+    """Default stages get a fake audio tagger; tests can change its output."""
+    fake = FakeTagger()
+    monkeypatch.setattr("videosearch.audio.load_tagger", lambda device="cuda": fake)
     return fake

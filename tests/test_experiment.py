@@ -1,0 +1,269 @@
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from videosearch import db, embed, eval as ev
+from videosearch import experiment as ex
+from videosearch.cli import main
+from videosearch.ingest import Ingest, StopSignal
+from videosearch.search import Searcher
+from test_ingest import drop, env, make_video  # noqa: F401  (env is a fixture)
+from test_search import add_clip, add_video
+
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+
+
+# ------------------------------------------------------------------ prompt and text
+
+def test_caption2_prompt_has_everything_and_names_the_language():
+    p = ex.caption2_prompt("きょうはいい天気ですね", "Japanese", "SALE 50%", "fast, excited speech in Japanese; loud")
+    assert "Transcript (Japanese): きょうはいい天気ですね" in p
+    assert "On-screen text: SALE 50%" in p
+    assert "Audio notes: fast, excited speech in Japanese; loud" in p
+    assert "2-3 sentences" in p and "gist in English" in p and "Do not invent" in p
+    assert p.index("Transcript") < p.index("On-screen") < p.index("Audio notes") < p.index("Describe")
+
+
+def test_caption2_prompt_leaves_out_empty_parts():
+    p = ex.caption2_prompt("", None, "  ", None)
+    assert "Transcript" not in p and "On-screen" not in p and "Audio notes" not in p
+    assert "No transcript, on-screen text or audio notes." in p
+    assert "Transcript: hello" in ex.caption2_prompt("hello", None, None, None)   # no language known
+
+
+def test_transcript_is_truncated_at_a_word_boundary():
+    long = " ".join(f"word{i}" for i in range(400))
+    p = ex.caption2_prompt(long, "English", None, None)
+    line = next(l for l in p.splitlines() if l.startswith("Transcript"))
+    body = line.split("): ", 1)[1]
+    assert body.endswith(" ...") and len(body) <= ex.TRANSCRIPT_MAX_CHARS + 4
+    assert body[:-4].split()[-1] in {f"word{i}" for i in range(400)}      # no half word
+    cjk = "あ" * 2000                                                       # no spaces: hard cut
+    assert len(ex.shorten(cjk, 100)) == 104 and ex.shorten("short text", 100) == "short text"
+
+
+def test_variant_text_audio():
+    t = ex.variant_text("audio", "こんにちは", "SALE", "Japanese", "fast speech in Japanese", "ignored")
+    assert t == "Speech (Japanese): こんにちは\nOn-screen text: SALE\nAudio: fast speech in Japanese"
+    assert ex.variant_text("audio", "hi", None, None, None, None) == "Speech: hi"
+    assert ex.variant_text("audio", None, None, None, "loud; music", None) == "Audio: loud; music"
+    assert ex.variant_text("audio", None, None, None, None, None) == ""
+    # the speech/on-screen part of the normal embedding is a prefix of the audio variant
+    base = embed.fused_text("hi there", "SALE")
+    assert ex.variant_text("audio", "hi there", "SALE", None, "loud", None) == base + "\nAudio: loud"
+
+
+def test_variant_text_rich():
+    t = ex.variant_text("rich", "こんにちは", "SALE", "Japanese", "fast speech in Japanese",
+                        "Two men talk quickly outdoors.")
+    assert t.splitlines() == ["Description: Two men talk quickly outdoors.",
+                              "Audio: fast speech in Japanese", "Speech (Japanese): こんにちは",
+                              "On-screen text: SALE"]
+    assert ex.variant_text("rich", None, None, None, None, "A cat.") == "Description: A cat."
+    with pytest.raises(ValueError):
+        ex.variant_text("nope", None, None, None, None, None)
+
+
+# ------------------------------------------------------------------ runs
+
+@pytest.fixture
+def library(env, tmp_path, fake_captioner):
+    cfg, con = env
+    drop(make_video(tmp_path / "v.mp4", seconds=2), cfg.folders.inbox)
+    drop(make_video(tmp_path / "w.mp4", seconds=2, color="blue"), cfg.folders.inbox)
+    assert Ingest(cfg, con).run().done == 2
+    return cfg, con
+
+
+def shas(con):
+    return [r[0] for r in con.execute("SELECT sha256 FROM videos ORDER BY id")]
+
+
+@needs_ffmpeg
+def test_caption2_never_touches_the_normal_caption(library, fake_captioner):
+    cfg, con = library
+    sha = shas(con)[0]
+    normal_json = (cfg.folders.sidecars / sha / "captions.json").read_bytes()
+    fake_captioner.text = "Two people talk."
+    fake_captioner.calls.clear()
+
+    r = ex.run_caption2(cfg, con)
+
+    assert (r.done, r.failed, r.clips) == (2, 0, 2) and len(fake_captioner.calls) == 2
+    assert (cfg.folders.sidecars / sha / "captions.json").read_bytes() == normal_json
+    assert {row[0] for row in con.execute("SELECT caption FROM clips")} == {"A red square on a plain background."}
+    out = json.loads((cfg.folders.sidecars / sha / "exp" / "caption2.json").read_text())
+    assert out["clips"] == {"0": "Two people talk."} and out["max_new_tokens"] == 160
+    prompt, tokens = fake_captioner.prompts[0]
+    assert tokens == 160 and "Transcript (English): Hello there." in prompt
+    assert "Audio notes: " in prompt and prompt == out["prompts"]["0"]
+    assert ex.load_caption2(cfg.folders.sidecars, sha) == {0: "Two people talk."}
+
+
+@needs_ffmpeg
+def test_caption2_resumes_limit_and_force(library, fake_captioner):
+    cfg, con = library
+    fake_captioner.calls.clear()
+    r = ex.run_caption2(cfg, con, limit=1)
+    assert (r.done, r.left_for_next_run) == (1, 1)
+    r = ex.run_caption2(cfg, con)
+    assert (r.done, r.skipped) == (1, 1)                      # the first one is not redone
+    assert ex.run_caption2(cfg, con).done == 0
+    assert ex.run_caption2(cfg, con, force=True).done == 2
+    stopper = StopSignal()
+    stopper.requested = True
+    r = ex.run_caption2(cfg, con, stopper, force=True)
+    assert r.done == 0 and r.stopped == "interrupted" and r.left_for_next_run == 2
+
+
+@needs_ffmpeg
+def test_caption2_failure_is_counted_and_logged(library, fake_captioner):
+    cfg, con = library
+
+    def broken(images, fps, prompt=None, max_new_tokens=None):
+        raise RuntimeError("model fell over")
+
+    fake_captioner.caption = broken
+    r = ex.run_caption2(cfg, con)
+    assert (r.done, r.failed) == (0, 2) and len(r.failures) == 2
+
+
+@needs_ffmpeg
+def test_embed_variants_write_aligned_sidecars(library, fake_embedder, fake_captioner):
+    cfg, con = library
+    ex.run_caption2(cfg, con)
+    fake_embedder.calls.clear()
+    for name in ex.VARIANTS:
+        r = ex.run_embed(cfg, con, name)
+        assert (r.done, r.failed) == (2, 0)
+    sha = shas(con)[0]
+    d = cfg.folders.sidecars / sha / "exp"
+    arr = np.load(d / "audio.npy")
+    assert arr.dtype == np.float16 and arr.shape == (1, embed.DIMS)
+    info = json.loads((d / "audio.json").read_text())
+    assert info["variant"] == "audio" and info["clips"]["0"]["frames"] >= 2
+    texts = [c[2] for c in fake_embedder.calls]
+    assert any(t.startswith("Speech (English): Hello there.") and "\nAudio: " in t for t in texts)
+    assert any(t.startswith("Description: A red square") and "Speech (English)" in t for t in texts)
+    # same frames as the normal embedding: only the text differs; vectors differ from the stored ones
+    stored = np.load(cfg.folders.sidecars / sha / "embed.npy")
+    assert stored.shape == arr.shape and not np.array_equal(stored, arr)
+    assert np.allclose(np.load(d / "rich.npy").astype(np.float32),
+                       embed.unit(fake_embedder._vec(info_text(d / "rich.json"))), atol=1e-2)
+    # nothing in the normal index moved
+    assert con.execute("SELECT COUNT(*) FROM clip_vec").fetchone()[0] == 2
+
+
+def info_text(path):
+    return json.loads(path.read_text())["clips"]["0"]["text"]
+
+
+@needs_ffmpeg
+def test_embed_resumes_and_needs_prerequisites(library, fake_embedder, fake_captioner):
+    cfg, con = library
+    r = ex.run_embed(cfg, con, "rich")                     # no caption2 yet
+    assert (r.done, r.failed) == (0, 2)
+    ex.run_caption2(cfg, con)
+    assert ex.run_embed(cfg, con, "rich").done == 2
+    n = len(fake_embedder.calls)
+    r = ex.run_embed(cfg, con, "rich")
+    assert (r.done, r.skipped) == (0, 2) and len(fake_embedder.calls) == n
+    assert ex.run_embed(cfg, con, "rich", limit=1, force=True).done == 1
+    with pytest.raises(ex.ExperimentError):
+        ex.run_embed(cfg, con, "other")
+    for sha in shas(con):                                   # without audio notes: fails clearly
+        (cfg.folders.sidecars / sha / "audio.json").unlink()
+    assert ex.run_embed(cfg, con, "audio").failed == 2
+
+
+@needs_ffmpeg
+def test_cli_experiment_commands(library, config_file, capsys, fake_captioner):
+    assert main(["-c", str(config_file), "experiment", "caption2", "--limit", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "caption2: 1 video(s) / 1 clip(s) done" in out and "left for next run 1" in out
+    assert main(["-c", str(config_file), "experiment", "caption2"]) == 0
+    assert main(["-c", str(config_file), "experiment", "embed", "--name", "rich"]) == 0
+    assert "embed: 2 video(s)" in capsys.readouterr().out.split("caption2:")[-1]
+    assert main(["-c", str(config_file), "experiment", "embed", "--name", "nope"]) == 2
+
+
+# ------------------------------------------------------------------ eval variants
+
+@pytest.fixture
+def exp_library(tmp_path):
+    con = db.connect(":memory:")
+    a, b = add_video(con, "alpha.mp4"), add_video(con, "beta.mp4")
+    add_clip(con, a, 1, transcript="zebra crossing the street", start=10, end=20)   # idx 1 first
+    add_clip(con, a, 0, transcript="ocean waves at night", start=0, end=10)
+    add_clip(con, b, 0, transcript="mountain snow falling")
+    rng = np.random.default_rng(0)
+    side = tmp_path / "sidecars"
+    mats = {}
+    for sha, n in (("sha-alpha.mp4", 2), ("sha-beta.mp4", 1)):
+        m = rng.normal(size=(n, embed.DIMS)).astype(np.float16)
+        (side / sha / "exp").mkdir(parents=True)
+        np.save(side / sha / "exp" / "rich.npy", m)
+        mats[sha] = m
+    yield con, side, mats
+    con.close()
+
+
+def test_matrix_rows_follow_the_searchers_clip_order(exp_library):
+    con, side, mats = exp_library
+    s = Searcher(con, sidecars=side)
+    got = ex.matrix_loader("rich")(s)
+    rows = {r["id"]: (r["sha256"], r["idx"]) for r in con.execute(
+        "SELECT c.id, c.idx, v.sha256 FROM clips c JOIN videos v ON v.id=c.video_id")}
+    assert got.shape == (3, embed.DIMS) and got.dtype == np.float16
+    for i, cid in enumerate(s._ids):
+        sha, idx = rows[int(cid)]
+        assert np.array_equal(got[i], mats[sha][idx])
+
+
+def test_missing_vectors_are_an_error_not_a_mix(exp_library):
+    con, side, _ = exp_library
+    s = Searcher(con, sidecars=side)
+    with pytest.raises(ex.ExperimentError, match="3 of 3.*experiment embed --name audio"):
+        ex.matrix_loader("audio")(s)
+    shutil.rmtree(side / "sha-beta.mp4")
+    with pytest.raises(ex.ExperimentError, match="1 of 3"):
+        ex.matrix_loader("rich")(s)
+    with pytest.raises(ex.ExperimentError, match="no sidecars"):
+        ex.matrix_loader("rich")(Searcher(con))
+
+
+def test_eval_variants_registered_and_use_the_matrices(exp_library):
+    con, side, mats = exp_library
+    assert {"audio", "rich", "audio_hybrid", "rich_hybrid"} <= set(ev.VARIANTS)
+    assert "rich" not in ev.DEFAULT_VARIANTS and "hybrid" in ev.DEFAULT_VARIANTS
+    assert ev.VARIANTS["rich"].retrievers == {"vector"}
+    assert ev.VARIANTS["rich_hybrid"].retrievers == {"vector", "keyword"}
+    s = Searcher(con, sidecars=side)
+    video = {r["orig_name"]: r["id"] for r in con.execute("SELECT id, orig_name FROM videos")}
+    q = ev.EvalQuery(1, "zebra crossing", "descriptive", ["beta"], {video["beta.mp4"]}, ["beta.mp4"])
+    with ev.applied(s, ev.VARIANTS["rich"]):
+        assert s.matrix_override is not None and s.matrix_override.shape == s._matrix.shape
+        ranks_rich = ev.measure(s, q).rank
+    assert s.matrix_override is None
+    with ev.applied(s, ev.VARIANTS["vector"]):
+        ranks_base = ev.measure(s, q).rank
+    assert ranks_base is not None and ranks_rich is not None
+    report = ev.run(s, [q], [ev.VARIANTS["rich"], ev.VARIANTS["rich_hybrid"]])
+    assert set(report) == {"rich", "rich_hybrid"}
+
+
+def test_eval_cli_experimental_variant_without_vectors_fails_clearly(config_file, tmp_path, capsys):
+    from videosearch.config import ensure_folders, load_config
+
+    cfg = load_config(config_file)
+    ensure_folders(cfg)
+    con = db.connect(cfg.folders.db_path)
+    add_clip(con, add_video(con, "alpha.mp4"), 0, transcript="zebra crossing")
+    con.close()
+    f = tmp_path / "q.txt"
+    f.write_text("zebra crossing | alpha\n", encoding="utf-8")
+    assert main(["-c", str(config_file), "eval", str(f), "--variants", "rich"]) == 2
+    assert "experiment embed --name rich" in capsys.readouterr().err

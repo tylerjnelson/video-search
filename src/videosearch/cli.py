@@ -36,11 +36,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     rows = con.execute("SELECT status, COUNT(*) AS n FROM videos GROUP BY status").fetchall()
     counts = {r["status"]: r["n"] for r in rows}
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
-    from .ingest import CaptionStage, EmbedStage, Ingest
+    from .ingest import AudioStage, CaptionStage, EmbedStage, Ingest
 
-    captions, embeddings = CaptionStage(), EmbedStage()
+    captions, embeddings, notes = CaptionStage(), EmbedStage(), AudioStage()
     no_captions = len(Ingest(cfg, con, stages=[captions]).pending(captions))
     no_vectors = Ingest(cfg, con, stages=[embeddings]).pending(embeddings)
+    no_audio = len(Ingest(cfg, con, stages=[notes]).pending(notes))
     clips_no_vector = con.execute(
         "SELECT COUNT(*) FROM clips c JOIN videos v ON v.id=c.video_id "
         "WHERE v.status='done' AND v.duplicate_of IS NULL "
@@ -58,6 +59,8 @@ def cmd_status(args: argparse.Namespace) -> int:
               "(run `videosearch embed`)")
     if no_captions:
         print(f"captions missing: {no_captions} video(s) (run `videosearch caption`)")
+    if no_audio:
+        print(f"audio notes missing: {no_audio} video(s) (run `videosearch audio`)")
     return 0
 
 
@@ -209,6 +212,61 @@ def cmd_embed(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def cmd_audio(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "audio")
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).backfill("audio", limit=args.limit or None)
+    finally:
+        con.close()
+        lock.release()
+    print(f"audio notes for {r.done} video(s), failed {r.failed}, missing from library "
+          f"{r.missing}, left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
+def cmd_experiment(args: argparse.Namespace) -> int:
+    from . import experiment as ex
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    if args.what == "embed" and args.name not in ex.VARIANTS:
+        raise ConfigError(f"unknown variant {args.name!r} (available: {', '.join(ex.VARIANTS)})")
+    lock = job_lock(cfg.folders.data, f"experiment {args.what}")
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            if args.what == "caption2":
+                r = ex.run_caption2(cfg, con, stop, args.limit or None, args.force)
+            else:
+                r = ex.run_embed(cfg, con, args.name, stop, args.limit or None, args.force)
+    finally:
+        con.close()
+        lock.release()
+    per_clip = f"{r.seconds / r.clips:.2f} s per clip" if r.clips else "-"
+    vram = f", peak VRAM {r.peak_vram_mb:.0f} MB" if r.peak_vram_mb else ""
+    print(f"{args.what}: {r.done} video(s) / {r.clips} clip(s) done in {r.seconds:.1f} s "
+          f"({per_clip}; model load {r.load_seconds:.1f} s{vram}); already done {r.skipped}, "
+          f"failed {r.failed}, missing from library {r.missing}, left for next run "
+          f"{r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
 def _mmss(seconds: float) -> str:
     s = int(seconds)
     return f"{s // 60}:{s % 60:02d}"
@@ -256,7 +314,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     from . import eval as ev
     from .search import Searcher
 
-    names = [n for part in (args.variants or list(ev.VARIANTS)) for n in part.split(",") if n]
+    names = [n for part in (args.variants or list(ev.DEFAULT_VARIANTS)) for n in part.split(",") if n]
     unknown = [n for n in names if n not in ev.VARIANTS]
     if unknown:
         raise ConfigError(f"unknown variant(s): {', '.join(unknown)} "
@@ -398,6 +456,28 @@ def build_parser() -> argparse.ArgumentParser:
     emb.add_argument("-v", "--verbose", action="store_true", help="debug output")
     emb.set_defaults(func=cmd_embed)
 
+    aud = sub.add_parser("audio", help="add missing audio notes (language, speech rate, loudness, "
+                                       "sound tags) to library files")
+    aud.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    aud.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+    aud.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    aud.set_defaults(func=cmd_audio)
+
+    exp = sub.add_parser("experiment", help="experiments on top of the index (nothing in the "
+                                            "default pipeline changes)")
+    exp_sub = exp.add_subparsers(dest="what", required=True)
+    for what, text in (("caption2", "second caption per clip that also sees transcript, "
+                                    "on-screen text and audio notes"),
+                       ("embed", "re-embed every clip with a different text part")):
+        e = exp_sub.add_parser(what, help=text)
+        if what == "embed":
+            e.add_argument("--name", required=True, help="variant: audio or rich")
+        e.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+        e.add_argument("--force", action="store_true", help="redo files that already have output")
+        e.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+        e.add_argument("-v", "--verbose", action="store_true", help="debug output")
+        e.set_defaults(func=cmd_experiment)
+
     sea = sub.add_parser("search", help="search the library")
     sea.add_argument("query", help='words to look for; "quoted text" matches as a phrase')
     sea.add_argument("-n", "--limit", type=int, default=20, help="max videos (default 20)")
@@ -410,7 +490,8 @@ def build_parser() -> argparse.ArgumentParser:
     evl = sub.add_parser("eval", help="measure search quality on a file of queries with known answers")
     evl.add_argument("file", help="query file (see eval/queries.example.txt)")
     evl.add_argument("--variants", nargs="+", metavar="NAME",
-                     help="variants to compare (default: hybrid, vector, keyword, hybrid_equal); "
+                     help="variants to compare (default: hybrid, vector, keyword, hybrid_equal; the "
+                          "experiments audio, rich, audio_hybrid, rich_hybrid need `experiment embed`); "
                           "the per-query table is for the first one")
     evl.add_argument("--json", metavar="PATH", help="write all results as JSON")
     evl.add_argument("--cpu", action="store_true", help="embed the queries on the CPU")

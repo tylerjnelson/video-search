@@ -121,7 +121,7 @@ def test_run_variants(con, searcher_library, fake_embedder):
     calls = []
     orig = fake_embedder.embed_query
     fake_embedder.embed_query = lambda t: (calls.append(t), orig(t))[1]
-    report = ev.run(s, [q, q2], list(ev.VARIANTS.values()))
+    report = ev.run(s, [q, q2], [ev.VARIANTS[n] for n in ev.DEFAULT_VARIANTS])
     assert set(report) == {"hybrid", "vector", "keyword", "hybrid_equal"}
     assert len(calls) == 2                                     # model queried once per query text
     assert s.query_cache is None and s.retrievers == {"vector", "keyword"} and s.matrix_override is None

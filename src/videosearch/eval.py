@@ -34,6 +34,7 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+from .experiment import matrix_loader
 from .search import Row, Searcher
 
 DEFAULT_TYPE = "descriptive"
@@ -173,7 +174,17 @@ VARIANTS: dict[str, Variant] = {v.name: v for v in (
     Variant("vector", retrievers=frozenset({"vector"}), description="vector retriever only"),
     Variant("keyword", retrievers=frozenset({"keyword"}), description="keyword retriever only"),
     Variant("hybrid_equal", weights={"keyword": 1.0}, description="keyword weight 1.0"),
+    # Experimental vectors (`videosearch experiment embed`): same frames, different text part.
+    # The keyword index is the normal one, so only the vector side changes.
+    Variant("audio", retrievers=frozenset({"vector"}), matrix=matrix_loader("audio"),
+            description="vector only; text part adds audio notes and the speech language"),
+    Variant("rich", retrievers=frozenset({"vector"}), matrix=matrix_loader("rich"),
+            description="vector only; text part is caption2, audio notes, speech, on-screen text"),
+    Variant("audio_hybrid", matrix=matrix_loader("audio"), description="audio vectors + keyword"),
+    Variant("rich_hybrid", matrix=matrix_loader("rich"), description="rich vectors + keyword"),
 )}
+
+DEFAULT_VARIANTS = ("hybrid", "vector", "keyword", "hybrid_equal")   # the experiments are asked for
 
 
 @contextmanager
