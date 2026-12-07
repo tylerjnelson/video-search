@@ -276,8 +276,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     db.connect(cfg.folders.db_path).close()   # create / migrate before serving
     searcher = Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars)
     shown = "localhost" if host in ("127.0.0.1", "::1") else host
-    print(f"Video search running at http://{shown}:{port} \u2014 close this window to stop",
-          flush=True)
+    # The hint only makes sense in a console window (the .bat), not under systemd.
+    hint = " \u2014 close this window to stop" if sys.stdout.isatty() else ""
+    print(f"Video search running at http://{shown}:{port}{hint}", flush=True)
     print(f"{searcher.clip_count} clip(s) loaded", flush=True)
     uvicorn.run(create_app(cfg, searcher=searcher, port=port), host=host, port=port,
                 log_level="info", access_log=False)
