@@ -149,11 +149,11 @@ def test_rerunning_an_earlier_stage_resets_later_ones(env, tmp_path_factory):
     # Mark "after" as done by hand, then bump the segment version: both must rerun.
     con.execute("INSERT INTO video_stages(video_id, stage, version) VALUES (1, 'after', '1')")
     seg_v2 = SegmentStage()
-    seg_v2.version = "2"
+    seg_v2.version = "test-v2"
     After.stop = False
     calls.clear()
     r = Ingest(cfg, con, [ProbeStage(), seg_v2, After()]).run()
     assert r.done == 1
     assert calls == [1]
     rows = dict(con.execute("SELECT stage, version FROM video_stages").fetchall())
-    assert rows == {"probe": "1", "segment": "2", "after": "1"}
+    assert rows == {"probe": "1", "segment": "test-v2", "after": "1"}

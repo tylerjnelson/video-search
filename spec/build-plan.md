@@ -268,7 +268,7 @@ video-search/
   - [x] Package skeleton: config loading, SQLite schema with migrations, `videosearch init` / `status`, pytest suite.
   - [x] Inbox scan, stable-file check, hashing, exact-duplicate detection, ffprobe stage, stage-major runner with per-stage markers (resume, retry of failed files, rename between runs), moves to `library\` / `_failed\` with a `.log`, `--limit`.
   - [x] Segmentation (whole file ≤ 60 s; PySceneDetect `AdaptiveDetector` on OpenCV for longer files, ~2.5 s per 100 s of video; `clips.json` + `clips` rows). Sentence-end splitting reads `transcript.json`, so the Whisper stage runs before segmentation. Redoing a stage resets the stages after it.
-  - [ ] Whisper stage: transcript, language, hallucination guard.
+  - [x] Whisper stage: transcript with word timestamps, spoken language, hallucination guard (`transcript.json`; discarded text is kept there for review). Clip rows get the transcript words whose midpoint falls inside the clip. On the 10 samples: RTF ≈ 0.046 including decode (~1.6 s per 35 s clip), all languages detected at p ≥ 0.89. Per-segment detection of extra languages (`speech_langs`) is not done yet.
   - [ ] OCR stage: text language and per-script re-run.
   - [ ] Frames and caption stage (`--skip-captions`, back-fill).
   - [ ] `--until` time budget, clean stop on Ctrl-C, exit-criteria run.

@@ -19,9 +19,9 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, segment
+from . import db, segment, transcribe
 from .config import Config
-from .fsutil import move_unique, sha256_file, unique_destination, write_json
+from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
 from .probe import as_dict, probe
 
@@ -68,11 +68,58 @@ class ProbeStage(Stage):
         log.debug("probe %s: %s", video.path.name, as_dict(info))
 
 
+class TranscribeStage(Stage):
+    """Speech-to-text and spoken language; writes `transcript.json`."""
+
+    name = "transcribe"
+    version = "1"
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def load(self) -> None:
+        self.model = (self._factory or transcribe.load_model)()
+
+    def unload(self) -> None:
+        self.model = None
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        acodec = con.execute("SELECT acodec FROM videos WHERE id=?", (video.id,)).fetchone()[0]
+        if acodec:
+            result = transcribe.transcribe(self.model, transcribe.extract_audio(video.path))
+        else:
+            result = {"language": transcribe.UNKNOWN, "language_prob": 0.0,
+                      "segments": [], "discarded": None, "no_audio": True}
+        write_json(video.sidecars / "transcript.json", {
+            "version": self.version, "model": transcribe.MODEL, **result,
+        })
+        con.execute(
+            "UPDATE videos SET speech_lang=?, speech_lang_prob=? WHERE id=?",
+            (result["language"], result["language_prob"], video.id),
+        )
+        if result["discarded"]:
+            log.info("transcribe %s: discarded (%s): %r", video.path.name,
+                     result["discarded"]["reason"], result["discarded"]["text"][:80])
+        log.debug("transcribe %s: %s %.2f, %d segment(s)", video.path.name,
+                  result["language"], result["language_prob"], len(result["segments"]))
+
+
 class SegmentStage(Stage):
-    """Split the video into clips; writes `clips.json` and the `clips` rows."""
+    """Split the video into clips; writes `clips.json` and the `clips` rows.
+
+    Each clip row also gets the transcript words that fall inside it.
+    """
 
     name = "segment"
-    version = "1"
+    version = "2"
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         duration = con.execute("SELECT duration FROM videos WHERE id=?", (video.id,)).fetchone()[0]
@@ -85,7 +132,9 @@ class SegmentStage(Stage):
             except Exception as e:  # unreadable by OpenCV: split on time/transcript only
                 log.warning("shot detection failed for %s: %s", video.path.name, e)
                 method = "fixed"
-        sentences = segment.sentence_ends(video.sidecars / "transcript.json")
+        transcript_path = video.sidecars / "transcript.json"
+        transcript = read_json(transcript_path) if transcript_path.exists() else {}
+        sentences = segment.sentence_ends(transcript_path)
         clips = segment.plan_clips(duration, cuts, sentences)
 
         write_json(video.sidecars / "clips.json", {
@@ -97,15 +146,19 @@ class SegmentStage(Stage):
         })
         con.execute("DELETE FROM clips WHERE video_id=?", (video.id,))
         con.executemany(
-            "INSERT INTO clips(video_id, idx, start_s, end_s) VALUES (?, ?, ?, ?)",
-            [(video.id, i, c.start, c.end) for i, c in enumerate(clips)],
+            "INSERT INTO clips(video_id, idx, start_s, end_s, transcript) VALUES (?, ?, ?, ?, ?)",
+            [
+                (video.id, i, c.start, c.end, transcribe.clip_text(transcript, c.start, c.end))
+                for i, c in enumerate(clips)
+            ],
         )
         log.debug("segment %s: %s, %d cut(s), %d clip(s)",
                   video.path.name, method, len(cuts), len(clips))
 
 
 def default_stages() -> list[Stage]:
-    return [ProbeStage(), SegmentStage()]
+    # Transcribe runs before segmentation: long files are split at sentence ends.
+    return [ProbeStage(), TranscribeStage(), SegmentStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
