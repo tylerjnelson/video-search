@@ -30,6 +30,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     rows = con.execute("SELECT status, COUNT(*) AS n FROM videos GROUP BY status").fetchall()
     counts = {r["status"]: r["n"] for r in rows}
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
+    from .ingest import CaptionStage, Ingest
+
+    captions = CaptionStage()
+    no_captions = len(Ingest(cfg, con, stages=[captions]).pending(captions))
     con.close()
 
     waiting = len(video_files(cfg.folders.inbox))
@@ -38,6 +42,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if counts:
         print(" (" + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) + ")", end="")
     print(f"\nclips: {clips}")
+    if no_captions:
+        print(f"captions missing: {no_captions} video(s) (run `videosearch caption`)")
     return 0
 
 
@@ -67,7 +73,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     limit = cfg.ingest.default_limit if args.limit is None else args.limit
     con = db.connect(cfg.folders.db_path)
     try:
-        r = Ingest(cfg, con).run(limit=limit or None)
+        r = Ingest(cfg, con, skip_optional=args.skip_captions).run(limit=limit or None)
     finally:
         con.close()
     print(
@@ -77,6 +83,24 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     )
     for name in r.failures:
         print(f"  failed: {name} (see _failed/{name}.log)")
+    return 1 if r.failed else 0
+
+
+def cmd_caption(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        r = Ingest(cfg, con).backfill("caption", limit=args.limit or None)
+    finally:
+        con.close()
+    print(f"captioned {r.done}, failed {r.failed}, missing from library {r.missing}, "
+          f"left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
     return 1 if r.failed else 0
 
 
@@ -91,8 +115,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     ing = sub.add_parser("ingest", help="process ready files in the inbox")
     ing.add_argument("--limit", type=int, help="max files this run (default from config; 0 = no limit)")
+    ing.add_argument("--skip-captions", action="store_true",
+                     help="skip visual captions (faster); back-fill later with `caption`")
     ing.add_argument("-v", "--verbose", action="store_true", help="debug output")
     ing.set_defaults(func=cmd_ingest)
+
+    cap = sub.add_parser("caption", help="add missing visual captions to library files")
+    cap.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    cap.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    cap.set_defaults(func=cmd_caption)
     return p
 
 

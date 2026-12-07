@@ -223,7 +223,7 @@ video-search/
       transcript.json        # whisper segments + words + language
       ocr.json               # per keyframe + language
       captions.json          # visual caption per clip + model
-      thumbs/<clip_id>.jpg
+      thumbs/<clip_idx>.jpg
     logs/
 ```
 
@@ -270,7 +270,7 @@ video-search/
   - [x] Segmentation (whole file ≤ 60 s; PySceneDetect `AdaptiveDetector` on OpenCV for longer files, ~2.5 s per 100 s of video; `clips.json` + `clips` rows). Sentence-end splitting reads `transcript.json`, so the Whisper stage runs before segmentation. Redoing a stage resets the stages after it.
   - [x] Whisper stage: transcript with word timestamps, spoken language, hallucination guard (`transcript.json`; discarded text is kept there for review). Clip rows get the transcript words whose midpoint falls inside the clip. On the 10 samples: RTF ≈ 0.046 including decode (~1.6 s per 35 s clip), all languages detected at p ≥ 0.89. Per-segment detection of extra languages (`speech_langs`) is not done yet.
   - [x] OCR stage: 2–4 keyframes per clip (a frame identical to the previous one is not re-read), per-box script re-run, deduplicated text per clip, text language (`ocr.json`, `clips.ocr_text`, `videos.text_lang`). Detection is capped at 960 px and each model uses 4 CPU threads (all cores per model was slower and erratic): ~0.3 s per frame, so ~1 s per 35 s clip. On the 10 samples, text language matched the visible captions and watermark-only files were "unknown". None of the samples has non-Latin on-screen text, so the script re-run is only checked on rendered captions so far.
-  - [ ] Frames and caption stage (`--skip-captions`, back-fill).
+  - [x] Thumbnail and caption stages. A thumbnail per clip (middle frame, 480 px, `sidecars/<sha>/thumbs/<idx>.jpg`, ~26 KB, ~0.15 s per clip). Made at ingest rather than when a result is first shown, so results pages load at once and still show thumbnails for files moved later. Windows' own thumbnails are not used: they are one per file rather than per clip, not always present, and hard to read from WSL. Captions use 8 evenly spaced frames per clip from one ffmpeg pass (~0.1–0.6 s), Qwen3-VL-2B-Instruct greedy, ≤ 120 tokens: ~2.2 s per clip, 4.4 GB peak (`captions.json`, `clips.caption`). `ingest --skip-captions` leaves them out; `videosearch caption` back-fills files in the library and `status` shows how many are missing. Optional stages are not part of `pipeline_version`. On the 10 samples: ingest without captions 49 s, then back-fill of 16 clips 50 s including the model load.
   - [ ] `--until` time budget, clean stop on Ctrl-C, exit-criteria run.
 
 ### Phase 2: Embedding, index, service and web UI

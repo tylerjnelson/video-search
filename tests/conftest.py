@@ -75,3 +75,23 @@ def fake_reader(monkeypatch):
     fake = FakeReader()
     monkeypatch.setattr("videosearch.ocr.Reader", lambda: fake)
     return fake
+
+
+class FakeCaptioner:
+    """Stands in for the caption model so tests never load it onto the GPU."""
+
+    def __init__(self, text="A red square on a plain background."):
+        self.text = text
+        self.calls = []  # (number of frames, fps) per clip
+
+    def caption(self, images, fps):
+        self.calls.append((len(images), fps))
+        return self.text
+
+
+@pytest.fixture(autouse=True)
+def fake_captioner(monkeypatch):
+    """Default stages get a fake caption model; tests can change its output."""
+    fake = FakeCaptioner()
+    monkeypatch.setattr("videosearch.caption.load_model", lambda: fake)
+    return fake

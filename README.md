@@ -18,14 +18,16 @@ Local semantic search over a video library. Videos are split into clips, and eac
 - OCR models are small ONNX files that RapidOCR downloads from ModelScope on first use. The per-script models (Cyrillic, Arabic, Korean, ...) download only when a video needs them.
 
 ## Ingest (work in progress)
-`videosearch ingest [--limit N] [-v]` processes finished files in the inbox folder. Each stage runs over the whole batch before the next one starts, and records when it is done, so an interrupted run resumes where it stopped:
+`videosearch ingest [--limit N] [--skip-captions] [-v]` processes finished files in the inbox folder. Each stage runs over the whole batch before the next one starts, and records when it is done, so an interrupted run resumes where it stopped:
 
 1. **probe**: duration, size and codecs (ffprobe).
 2. **transcribe**: speech-to-text with word timestamps and spoken language (faster-whisper), with a guard against invented text on silence or music.
 3. **segment**: files up to 60 s are one clip; longer files are split at shot cuts and sentence ends into 15–60 s clips.
 4. **ocr**: on-screen text from 2–4 keyframes per clip and its language. Text in scripts the default model can't read is read again with the matching script model.
+5. **thumbs**: one thumbnail per clip.
+6. **caption**: a short visual description of each clip (Qwen3-VL-2B-Instruct on 8 frames). Optional: `--skip-captions` makes a large import about twice as fast, and `videosearch caption [--limit N]` adds the missing captions later to files already in the library. `videosearch status` shows how many are missing.
 
-Results go to SQLite (`data/library.db`) and per-video JSON sidecars (`data/sidecars/<sha256>/`). Finished files move to the library folder, exact duplicates are recorded, and failed files move to `<inbox>/_failed/` with a log. Captions, embeddings and search come in the next steps.
+Results go to SQLite (`data/library.db`) and per-video JSON sidecars and thumbnails (`data/sidecars/<sha256>/`). Finished files move to the library folder, exact duplicates are recorded, and failed files move to `<inbox>/_failed/` with a log. Embeddings and search come in the next steps.
 
 ## Contributing / repo hygiene
 This is a public repo. Secrets and personal or machine-specific details are never committed.

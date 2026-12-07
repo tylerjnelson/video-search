@@ -23,13 +23,14 @@ from __future__ import annotations
 import difflib
 import math
 import re
-import subprocess
 import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from . import frames
 
 UNKNOWN = "unknown"
 MODEL = "PP-OCRv6 small"
@@ -95,20 +96,7 @@ def keyframe_times(start: float, end: float) -> list[float]:
 
 def extract_frame(path: Path, t: float) -> np.ndarray | None:
     """Decode one frame at `t` seconds as a BGR array (None past the last frame)."""
-    import cv2
-
-    scale = (f"scale='if(gte(iw,ih),min({FRAME_MAX_SIDE},iw),-2)'"
-             f":'if(gte(iw,ih),-2,min({FRAME_MAX_SIDE},ih))'")
-    proc = subprocess.run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.3f}", "-i", str(path),
-         "-frames:v", "1", "-vf", scale, "-f", "image2pipe", "-c:v", "bmp", "-"],
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg frame at {t:.3f}s failed: {proc.stderr.decode(errors='replace')[-500:]}")
-    if not proc.stdout:
-        return None
-    return cv2.imdecode(np.frombuffer(proc.stdout, np.uint8), cv2.IMREAD_COLOR)
+    return frames.extract_frame(path, t, FRAME_MAX_SIDE)
 
 
 def same_frame(a: np.ndarray, b: np.ndarray) -> bool:
@@ -312,7 +300,7 @@ def ocr_video(reader: Reader, path: Path, clips: list[tuple[int, float, float]])
     frames with their lines, per-clip text, scripts used and text language.
     """
     reader.start_file()
-    frames: list[dict[str, Any]] = []
+    frame_log: list[dict[str, Any]] = []
     clip_text: dict[int, str] = {}
     all_lines: list[Line] = []
     prev_img = prev_lines = None
@@ -327,8 +315,8 @@ def ocr_video(reader: Reader, path: Path, clips: list[tuple[int, float, float]])
                 lines, same_as = prev_lines, prev_index
             else:
                 lines, same_as = reader.read(img), None
-                prev_img, prev_lines, prev_index = img, lines, len(frames)
-            frames.append({"t": t, "clip": idx, "same_as": same_as,
+                prev_img, prev_lines, prev_index = img, lines, len(frame_log)
+            frame_log.append({"t": t, "clip": idx, "same_as": same_as,
                            "lines": [asdict(l) for l in lines] if same_as is None else []})
             lines_in_clip += lines
         clip_lines = dedupe(lines_in_clip)
@@ -339,7 +327,7 @@ def ocr_video(reader: Reader, path: Path, clips: list[tuple[int, float, float]])
     scripts = sorted({l.script for l in all_lines} - {DEFAULT_SCRIPT})
     return {
         "model": MODEL,
-        "frames": frames,
+        "frames": frame_log,
         "clip_text": {str(k): v for k, v in clip_text.items()},
         "scripts": scripts,
         "language": lang["language"],

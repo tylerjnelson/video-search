@@ -5,6 +5,10 @@ stage starts, so each model is loaded once per batch. Each finished stage is
 recorded in `video_stages`, so an interrupted run resumes where it stopped.
 Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
+
+Optional stages (captions) can be skipped at ingest and back-filled later on
+files already in the library (`Ingest.backfill`). They are not part of
+`pipeline_version`, since nothing downstream depends on them.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import db, ocr, segment, transcribe
+from . import caption, db, frames, ocr, segment, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -29,6 +33,21 @@ log = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- stages
+
+def _free_gpu() -> None:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def _clips(con: sqlite3.Connection, video_id: int) -> list[tuple[int, float, float]]:
+    return [tuple(r) for r in con.execute(
+        "SELECT idx, start_s, end_s FROM clips WHERE video_id=? ORDER BY idx", (video_id,))]
+
 
 @dataclass
 class Video:
@@ -43,6 +62,7 @@ class Stage:
 
     name: str = ""
     version: str = "1"
+    optional: bool = False  # can be skipped at ingest and back-filled later
 
     def load(self) -> None:  # e.g. load a model onto the GPU
         pass
@@ -83,13 +103,7 @@ class TranscribeStage(Stage):
 
     def unload(self) -> None:
         self.model = None
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except ImportError:
-            pass
+        _free_gpu()
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         acodec = con.execute("SELECT acodec FROM videos WHERE id=?", (video.id,)).fetchone()[0]
@@ -173,9 +187,7 @@ class OcrStage(Stage):
         self.reader = None
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
-        clips = [tuple(r) for r in con.execute(
-            "SELECT idx, start_s, end_s FROM clips WHERE video_id=? ORDER BY idx", (video.id,))]
-        result = ocr.ocr_video(self.reader, video.path, clips)
+        result = ocr.ocr_video(self.reader, video.path, _clips(con, video.id))
         write_json(video.sidecars / "ocr.json", {"version": self.version, **result})
         con.executemany(
             "UPDATE clips SET ocr_text=? WHERE video_id=? AND idx=?",
@@ -187,14 +199,76 @@ class OcrStage(Stage):
                   result["scripts"] or "-")
 
 
+class ThumbStage(Stage):
+    """One JPEG thumbnail per clip, from the frame at the clip's middle."""
+
+    name = "thumbs"
+    version = "1"
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        rows = []
+        for idx, start, end in _clips(con, video.id):
+            img = frames.extract_frame(video.path, (start + end) / 2, frames.THUMB_MAX_SIDE)
+            if img is None:  # middle past the last decodable frame: use the start
+                img = frames.extract_frame(video.path, start, frames.THUMB_MAX_SIDE)
+            if img is None:
+                raise RuntimeError(f"no frame for the thumbnail of clip {idx}")
+            rel = f"thumbs/{idx}.jpg"
+            frames.save_thumb(img, video.sidecars / rel)
+            rows.append((rel, video.id, idx))
+        # Re-segmenting can leave fewer clips: drop thumbnails of clips that are gone.
+        keep = {Path(rel).name for rel, _, _ in rows}
+        for old in (video.sidecars / "thumbs").glob("*.jpg"):
+            if old.name not in keep:
+                old.unlink()
+        con.executemany("UPDATE clips SET thumb_path=? WHERE video_id=? AND idx=?", rows)
+        log.debug("thumbs %s: %d", video.path.name, len(rows))
+
+
+class CaptionStage(Stage):
+    """Visual caption per clip; writes `captions.json` and `clips.caption`."""
+
+    name = "caption"
+    version = "1"
+    optional = True
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def load(self) -> None:
+        self.model = (self._factory or caption.load_model)()
+
+    def unload(self) -> None:
+        self.model = None
+        _free_gpu()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        captions = {
+            str(idx): caption.caption_clip(self.model, video.path, start, end)
+            for idx, start, end in _clips(con, video.id)
+        }
+        write_json(video.sidecars / "captions.json", {
+            "version": self.version, "model": caption.MODEL, "frames": caption.FRAMES,
+            "frame_max_side": caption.FRAME_MAX_SIDE, "prompt": caption.PROMPT,
+            "clips": captions,
+        })
+        con.executemany(
+            "UPDATE clips SET caption=? WHERE video_id=? AND idx=?",
+            [(text, video.id, int(idx)) for idx, text in captions.items()],
+        )
+        log.debug("caption %s: %d clip(s)", video.path.name, len(captions))
+
+
 def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
-    # OCR reads keyframes per clip, so it runs after segmentation.
-    return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage()]
+    # OCR, thumbnails and captions work per clip, so they run after segmentation.
+    return [ProbeStage(), TranscribeStage(), SegmentStage(), OcrStage(), ThumbStage(),
+            CaptionStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
-    spec = ";".join(f"{s.name}={s.version}" for s in stages)
+    spec = ";".join(f"{s.name}={s.version}" for s in stages if not s.optional)
     return hashlib.sha256(spec.encode()).hexdigest()[:12]
 
 
@@ -217,6 +291,19 @@ class IngestResult:
         return {k: v for k, v in self.__dict__.items() if k not in ("job_id", "failures")}
 
 
+@dataclass
+class BackfillResult:
+    job_id: int
+    done: int = 0
+    failed: int = 0
+    missing: int = 0          # library file not found (moved or deleted)
+    left_for_next_run: int = 0
+    failures: list[str] = field(default_factory=list)
+
+    def counts(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if k not in ("job_id", "failures")}
+
+
 # --------------------------------------------------------------------------- runner
 
 def _utc_now() -> str:
@@ -224,10 +311,12 @@ def _utc_now() -> str:
 
 
 class Ingest:
-    def __init__(self, cfg: Config, con: sqlite3.Connection, stages: list[Stage] | None = None):
+    def __init__(self, cfg: Config, con: sqlite3.Connection, stages: list[Stage] | None = None,
+                 skip_optional: bool = False):
         self.cfg = cfg
         self.con = con
         self.stages = default_stages() if stages is None else stages
+        self.skip_optional = skip_optional  # e.g. --skip-captions
         self.version = pipeline_version(self.stages)
 
     # -- registration -------------------------------------------------------
@@ -365,6 +454,30 @@ class Ingest:
         ).fetchone()
         return row is not None and row["version"] == stage.version
 
+    def _run_stage(self, stage: Stage, video: Video) -> Exception | None:
+        """Run one stage on one video in a transaction; return the error, if any."""
+        con = self.con
+        # Later stages build on this one's output, so redoing it redoes them.
+        pos = [s.name for s in self.stages].index(stage.name)
+        later = [s.name for s in self.stages[pos + 1:]]
+        video.sidecars.mkdir(parents=True, exist_ok=True)
+        con.execute("BEGIN")
+        try:
+            stage.run(con, video)
+            con.execute(
+                "INSERT OR REPLACE INTO video_stages(video_id, stage, version) VALUES (?, ?, ?)",
+                (video.id, stage.name, stage.version),
+            )
+            con.executemany(
+                "DELETE FROM video_stages WHERE video_id=? AND stage=?",
+                [(video.id, name) for name in later],
+            )
+            con.execute("COMMIT")
+        except Exception as e:
+            con.execute("ROLLBACK")
+            return e
+        return None
+
     def run(self, limit: int | None = None, now: float | None = None) -> IngestResult:
         con = self.con
         job_id = con.execute(
@@ -394,9 +507,9 @@ class Ingest:
                 if video is not None:
                     batch.append(video)
 
-            for pos, stage in enumerate(self.stages):
-                # Later stages build on this one's output, so redoing it redoes them.
-                later = [s.name for s in self.stages[pos + 1:]]
+            for stage in self.stages:
+                if stage.optional and self.skip_optional:
+                    continue
                 todo = [v for v in batch if not self._stage_done(v, stage)]
                 if not todo:
                     continue
@@ -404,23 +517,9 @@ class Ingest:
                 stage.load()
                 try:
                     for video in todo:
-                        video.sidecars.mkdir(parents=True, exist_ok=True)
-                        con.execute("BEGIN")
-                        try:
-                            stage.run(con, video)
-                            con.execute(
-                                "INSERT OR REPLACE INTO video_stages(video_id, stage, version) "
-                                "VALUES (?, ?, ?)",
-                                (video.id, stage.name, stage.version),
-                            )
-                            con.executemany(
-                                "DELETE FROM video_stages WHERE video_id=? AND stage=?",
-                                [(video.id, name) for name in later],
-                            )
-                            con.execute("COMMIT")
-                        except Exception as e:
-                            con.execute("ROLLBACK")
-                            self._fail(video, video.path, stage.name, e)
+                        err = self._run_stage(stage, video)
+                        if err is not None:
+                            self._fail(video, video.path, stage.name, err)
                             result.failed += 1
                             result.failures.append(video.path.name)
                             batch.remove(video)
@@ -437,6 +536,77 @@ class Ingest:
                     result.failures.append(video.path.name)
 
             status, error = "done", None
+        except BaseException as e:
+            status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
+            raise
+        finally:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            con.execute(
+                "UPDATE jobs SET finished_at=strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), status=?, "
+                "counts=?, error=? WHERE id=?",
+                (status, json.dumps(result.counts()), error, job_id),
+            )
+        return result
+
+    # -- back-fill ----------------------------------------------------------
+
+    def pending(self, stage: Stage) -> list[Video]:
+        """Library videos (done, not duplicates) that lack `stage` at its current version."""
+        rows = self.con.execute(
+            "SELECT v.id, v.path, v.sha256 FROM videos v "
+            "LEFT JOIN video_stages s ON s.video_id=v.id AND s.stage=? AND s.version=? "
+            "WHERE v.status='done' AND v.duplicate_of IS NULL AND s.video_id IS NULL "
+            "ORDER BY v.id",
+            (stage.name, stage.version),
+        ).fetchall()
+        return [Video(r["id"], Path(r["path"]), r["sha256"], self._sidecars(r["sha256"]))
+                for r in rows]
+
+    def backfill(self, stage_name: str, limit: int | None = None) -> BackfillResult:
+        """Run a skipped optional stage on files already in the library.
+
+        Files stay where they are; a failure is logged and the file is tried
+        again on the next back-fill.
+        """
+        stage = next(s for s in self.stages if s.name == stage_name)
+        if not stage.optional:
+            raise ValueError(f"stage {stage_name} is not optional")
+        con = self.con
+        job_id = con.execute(
+            "INSERT INTO jobs(kind, limit_files) VALUES (?, ?)", (stage_name, limit)
+        ).lastrowid
+        result = BackfillResult(job_id)
+        status, error = "failed", None
+        try:
+            todo = self.pending(stage)
+            if limit:
+                result.left_for_next_run = max(0, len(todo) - limit)
+                todo = todo[:limit]
+            present = []
+            for video in todo:
+                if video.path.exists():
+                    present.append(video)
+                else:
+                    log.warning("%s: missing from the library: %s", stage_name, video.path)
+                    result.missing += 1
+            if present:
+                log.info("stage %s: %d file(s)", stage.name, len(present))
+                stage.load()
+                try:
+                    for video in present:
+                        err = self._run_stage(stage, video)
+                        if err is None:
+                            result.done += 1
+                            continue
+                        log.error("%s failed for %s: %s: %s", stage_name, video.path.name,
+                                  type(err).__name__, err)
+                        log.debug("".join(traceback.format_exception(err)).rstrip())
+                        result.failed += 1
+                        result.failures.append(video.path.name)
+                finally:
+                    stage.unload()
+            status = "done"
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
             raise
