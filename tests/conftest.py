@@ -14,7 +14,10 @@ def config_file(tmp_path: Path) -> Path:
         'data = "data"\n'
         '\n'
         '[ingest]\n'
-        'stable_seconds = 0\n',
+        'stable_seconds = 0\n'
+        '\n'
+        '[groups]\n'
+        'enabled = false\n',
         encoding="utf-8",
     )
     return path

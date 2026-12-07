@@ -11,6 +11,9 @@ that size. Size is a necessary condition, so files of other sizes are never read
   the copy's record is removed (database row only);
 - a record whose file is nowhere is marked `missing` (hidden from search, index kept), and comes
   back as soon as the file is found again;
+- a file found in another group folder (the first folder under the library) was moved by the user:
+  it is locked against automatic regrouping; found in the unsorted folder or the library folder
+  itself, it is unlocked (see `groups`);
 - a library file nothing points to is recorded as a duplicate if it is a copy of an indexed video
   whose own file exists, else reported as unindexed (move it to the inbox to ingest it).
 """
@@ -28,6 +31,7 @@ from typing import Callable
 
 from .config import FAILED_DIRNAME, Config
 from .fsutil import sha256_file
+from .groups import group_of
 from .inbox import is_video_name
 
 log = logging.getLogger(__name__)
@@ -129,7 +133,7 @@ def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: flo
     progress({"stage": "scan", "done": 0, "total": 0, "file": None})
     found = walk_library(cfg.folders.library)
     rows = con.execute(
-        "SELECT id, sha256, path, size, mtime, status, duplicate_of, missing FROM videos "
+        "SELECT id, sha256, path, size, mtime, status, duplicate_of, missing, group_locked FROM videos "
         "WHERE status IN ('done', 'duplicate') ORDER BY id").fetchall()
     result.checked = len(rows)
 
@@ -176,6 +180,7 @@ def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: flo
         by_size.setdefault(size, []).append(p)
 
     updates: list[tuple[int, str, int, float]] = []     # (id, new path, size, mtime)
+    locks: list[tuple[int, int]] = []                   # (id, group_locked) after a move by the user
     flag_missing: list[int] = []
     promoted: set[int] = set()                          # duplicate records that became the original
     for i, r in enumerate(pending):
@@ -223,6 +228,14 @@ def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: flo
             result.rematched += 1
         if match != r["path"]:
             result.moved.append((r["path"], match))
+            # The program's own moves change the stored path itself, so a file found elsewhere was
+            # moved by the user: into a group folder it stays there (locked); back to the
+            # unsorted folder or the library folder it is free to be regrouped again.
+            old_group, new_group = group_of(cfg, r["path"]), group_of(cfg, match)
+            if new_group == "" and r["group_locked"]:
+                locks.append((r["id"], 0))
+            elif new_group and new_group != old_group:
+                locks.append((r["id"], 1))
         log.debug("found %s at %s", r["path"], match)
 
     # 3. library files no record points to: copies of an indexed video, or unindexed
@@ -256,6 +269,8 @@ def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: flo
         for vid, path, size, mtime in updates:
             con.execute("UPDATE videos SET path=?, orig_name=?, size=?, mtime=? WHERE id=?",
                         (path, Path(path).name, size, mtime, vid))
+        for vid, value in locks:
+            con.execute("UPDATE videos SET group_locked=? WHERE id=?", (value, vid))
         for vid in clear_missing:
             con.execute("UPDATE videos SET missing=0 WHERE id=?", (vid,))
         for vid in flag_missing:

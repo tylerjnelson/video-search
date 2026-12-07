@@ -32,7 +32,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, caption, db, embed, frames, neardup, ocr, segment, transcribe
+from . import audio, caption, db, embed, frames, groups, neardup, ocr, segment, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -479,6 +479,7 @@ class IngestResult:
     left_for_next_run: int = 0
     unfinished: int = 0       # stopped part-way; stays in the inbox and resumes
     possible_duplicates: int = 0  # near-duplicate pairs newly flagged after the run
+    regrouped: int = 0        # files the automatic grouping moved after the run
     stopped: str | None = None  # why the run stopped early ("time limit", "interrupted")
     failures: list[str] = field(default_factory=list)
 
@@ -494,6 +495,7 @@ class BackfillResult:
     missing: int = 0          # library file not found (moved or deleted)
     left_for_next_run: int = 0
     possible_duplicates: int = 0  # near-duplicate pairs newly flagged (embed back-fill only)
+    regrouped: int = 0        # files the automatic grouping moved (embed back-fill only)
     stopped: str | None = None
     failures: list[str] = field(default_factory=list)
 
@@ -509,6 +511,7 @@ class UpgradeResult:
     missing: int = 0
     left_for_next_run: int = 0
     possible_duplicates: int = 0  # near-duplicate pairs newly flagged after the upgrade
+    regrouped: int = 0        # files the automatic grouping moved after the upgrade
     stopped: str | None = None
     stages: dict[str, int] = field(default_factory=dict)   # stage -> videos it ran for
     failures: list[str] = field(default_factory=list)
@@ -700,7 +703,12 @@ class Ingest:
         os.rename(src, dest)
 
     def _finish(self, video: Video) -> None:
-        dest = unique_destination(self.cfg.folders.library, video.path.name)
+        # With automatic grouping a finished file waits in the unsorted folder for the regroup
+        # pass; without it, it goes to the library folder itself.
+        folder = self.cfg.folders.library
+        if self.cfg.groups.enabled:
+            folder = folder / self.cfg.groups.unsorted_folder
+        dest = unique_destination(folder, video.path.name)
         con = self.con
         con.execute("BEGIN")
         try:
@@ -714,7 +722,7 @@ class Ingest:
             con.execute("ROLLBACK")
             raise
         con.execute("COMMIT")
-        log.info("done %s -> library/%s", video.path.name, dest.name)
+        log.info("done %s -> %s", video.path.name, dest.relative_to(self.cfg.folders.library))
 
     def _fail(self, video: Video | None, path: Path, stage: str, err: BaseException) -> None:
         detail = "".join(traceback.format_exception(err)).rstrip()
@@ -841,6 +849,7 @@ class Ingest:
 
             if result.done:
                 result.possible_duplicates = self._near_duplicates()
+                result.regrouped = self._regroup()
             status, error = ("stopped" if result.stopped else "done"), None
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
@@ -920,6 +929,14 @@ class Ingest:
             log.info("%d possible duplicate pair(s) found", r.flagged_new)
         return r.flagged_new if r is not None else 0
 
+    def _regroup(self) -> int:
+        """Put the new videos into groups (and tidy the others); returns the files moved.
+        Never raises: a failure here must not fail the run."""
+        r = groups.update_quietly(self.cfg, self.con)
+        if r is not None and r.moved:
+            log.info("automatic grouping moved %d file(s)", r.moved)
+        return r.moved if r is not None else 0
+
     def _finish_job(self, job_id: int, result, status: str, error: str | None) -> None:
         if self.con.in_transaction:
             self.con.execute("ROLLBACK")
@@ -950,6 +967,7 @@ class Ingest:
             result.done = self._run_backfill(stage, todo, result, set())
             if stage_name == "embed" and result.done:
                 result.possible_duplicates = self._near_duplicates()
+                result.regrouped = self._regroup()
             status = "stopped" if result.stopped else "done"
         except BaseException as e:
             status, error = ("stopped" if isinstance(e, KeyboardInterrupt) else "failed"), repr(e)
@@ -986,6 +1004,7 @@ class Ingest:
                 result.stages[stage.name] = self._run_backfill(stage, todo, result, failed_ids)
             if result.stages.get("embed"):
                 result.possible_duplicates = self._near_duplicates()
+                result.regrouped = self._regroup()
             still = set()   # files where something is still out of date
             for stage in self.stages:
                 if stage.name in stale:

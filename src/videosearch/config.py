@@ -68,6 +68,18 @@ class Duplicates:
 
 
 @dataclass(frozen=True)
+class Groups:
+    """Automatic grouping of library videos into subfolders (see groups.py). Provisional values."""
+    enabled: bool = True
+    unsorted_folder: str = "_unsorted"   # where new videos wait; also the library folder itself
+    assign_threshold: float = 0.55       # min cosine of a video to a group's centroid to join it
+    move_margin: float = 0.08            # another group must beat the current one by this much
+    cluster_threshold: float = 0.60      # min average-linkage cosine to form a new group
+    min_group_size: int = 3
+    max_group_size: int = 150            # a bigger group is split in two
+
+
+@dataclass(frozen=True)
 class Players:
     media_player: str = "default"
     vlc: str | None = None
@@ -80,6 +92,7 @@ class Config:
     search: Search = field(default_factory=Search)
     players: Players = field(default_factory=Players)
     duplicates: Duplicates = field(default_factory=Duplicates)
+    groups: Groups = field(default_factory=Groups)
     source: Path | None = None
 
 
@@ -150,14 +163,35 @@ def load_config(explicit: str | os.PathLike | None = None) -> Config:
     if not 0.0 <= dups.near_min_duration_ratio <= 1.0:
         raise ConfigError("[duplicates] near_min_duration_ratio must be between 0 and 1; "
                           f"got {dups.near_min_duration_ratio!r}")
+    groups = Groups(**_known(Groups, _section(raw, "groups"), "groups"))
+    _check_groups(groups)
     return Config(
         folders=folders,
         ingest=Ingest(**_known(Ingest, _section(raw, "ingest"), "ingest")),
         search=search,
         players=Players(**_known(Players, _section(raw, "players"), "players")),
         duplicates=dups,
+        groups=groups,
         source=path,
     )
+
+
+def _check_groups(g: Groups) -> None:
+    for key in ("assign_threshold", "cluster_threshold"):
+        if not 0.0 < getattr(g, key) <= 1.0:
+            raise ConfigError(f"[groups] {key} must be in (0, 1]; got {getattr(g, key)!r}")
+    if not 0.0 <= g.move_margin <= 1.0:
+        raise ConfigError(f"[groups] move_margin must be between 0 and 1; got {g.move_margin!r}")
+    if not isinstance(g.min_group_size, int) or g.min_group_size < 2:
+        raise ConfigError("[groups] min_group_size must be a whole number of at least 2")
+    if not isinstance(g.max_group_size, int) or g.max_group_size < 2 * g.min_group_size:
+        raise ConfigError("[groups] max_group_size must be a whole number of at least "
+                          "twice min_group_size")
+    name = g.unsorted_folder
+    if (not isinstance(name, str) or not name.strip() or name != name.strip()
+            or any(c in name for c in '<>:"/\\|?*') or name.startswith(".")
+            or name in (FAILED_DIRNAME,)):
+        raise ConfigError(f"[groups] unsorted_folder must be a plain folder name; got {name!r}")
 
 
 def ensure_folders(cfg: Config) -> None:

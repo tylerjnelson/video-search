@@ -38,7 +38,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import manage, neardup
+from . import groups, manage, neardup
 from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError, display_path
@@ -116,14 +116,14 @@ class JobManager:
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None,
               full: bool = False) -> dict:
-        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "audio" or "translate"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
             file_lock = JobLock(self.cfg.folders.data)
             file_lock.acquire(kind)                       # JobBusy if the CLI holds it
             try:
-                if kind not in ("rescan", "neardup"):
+                if kind not in ("rescan", "neardup", "regroup"):
                     self.searcher.set_device("cpu")       # free the GPU for the job's models
                 stop = StopSignal(deadline=until)
                 job = {"kind": kind, "stage": None, "files_done": 0, "files_total": 0,
@@ -175,9 +175,15 @@ class JobManager:
                               for m in rep["moved"]],
                     **{k: [display_path(x) for x in rep[k]]
                        for k in ("missing", "new_duplicates", "unindexed")}}
+                if result.rematched or result.new_duplicates or result.restored:
+                    again = groups.update_quietly(cfg, con)     # after the user's moves are known
+                    job["report"]["regrouped"] = again.moved if again is not None else 0
             elif job["kind"] == "neardup":   # database only, CPU only
                 result = neardup.run(cfg, con, all_videos=job["full"], progress=progress)
                 job["report"] = result.report()
+            elif job["kind"] == "regroup":   # database and library folders, CPU only
+                result = groups.run(cfg, con, progress=progress)
+                job["report"] = _group_report(result.report())
             else:
                 ing = self.factory(cfg, con, stop, progress)
                 if job["kind"] == "ingest":
@@ -210,6 +216,11 @@ class JobManager:
                 if self._file_lock is not None:
                     self._file_lock.release()
                     self._file_lock = None
+
+
+def _group_report(rep: dict) -> dict:
+    """A regroup report for the page: Windows paths."""
+    return {**rep, "moves": [dict(m, path=display_path(m["path"])) for m in rep["moves"]]}
 
 
 # --------------------------------------------------------------------------- request models
@@ -488,6 +499,29 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     def api_neardup_job(opts: NearDupOptions | None = None):
         """Flag possible duplicates (clip-vector similarity); `all` compares every video again."""
         return start_job("neardup", None, None, full=bool(opts and opts.all))
+
+    @app.post("/api/regroup")
+    def api_regroup():
+        """Sort library videos into group folders (assign, move, name, split); see `groups`."""
+        if not cfg.groups.enabled:
+            raise HTTPException(409, "automatic grouping is turned off ([groups] enabled)")
+        return start_job("regroup", None, None)
+
+    @app.get("/api/groups/moves")
+    def api_group_moves(limit: int = Query(50, ge=1, le=500)):
+        """The latest moves the program made between folders, newest first."""
+        out = []
+        with connect() as con:
+            for r in con.execute(
+                    "SELECT g.id, g.video_id, g.from_folder, g.to_folder, g.reason, g.moved_at, "
+                    "v.path FROM group_moves g JOIN videos v ON v.id = g.video_id "
+                    "ORDER BY g.id DESC LIMIT ?", (limit,)):
+                out.append({"id": r["id"], "video_id": r["video_id"],
+                            "file_name": Path(r["path"]).name,
+                            "windows_path": display_path(r["path"]),
+                            "from_folder": r["from_folder"], "to_folder": r["to_folder"],
+                            "reason": r["reason"], "moved_at": r["moved_at"]})
+        return {"moves": out, "enabled": cfg.groups.enabled}
 
     @app.post("/api/backfill")
     def api_backfill(opts: BackfillOptions):

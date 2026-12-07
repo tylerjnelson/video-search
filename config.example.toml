@@ -34,6 +34,23 @@ keyword_mode      = "quoted"
 near_threshold          = 0.90
 near_min_duration_ratio = 0.5
 
+[groups]
+# Automatic grouping: the library folder gets one level of subfolders, each a group of alike videos
+# (so "Show in Explorer" lands in a small folder). The folder is the group. The program creates
+# and names groups, puts new videos into them and moves videos between groups; nothing to approve.
+# A video you move into a group folder yourself stays there (after a rescan); moving it back to the
+# unsorted folder or the library folder hands it back to the program. Run `videosearch regroup
+# --dry-run -v` to see what it would do. All numbers are cosine similarities of video vectors
+# (the mean of a video's clip vectors) and PROVISIONAL: on a small mixed test library unrelated
+# videos scored 0.25-0.50, videos of the same kind (test patterns, text screens) 0.56-0.82.
+enabled           = true
+unsorted_folder   = "_unsorted"   # new videos wait here (files in the library folder itself too)
+assign_threshold  = 0.55          # a video joins the group whose centroid is at least this close
+move_margin       = 0.08          # another group must beat the current one by this much to take a video
+cluster_threshold = 0.60          # unsorted videos form a new group at this average similarity (keep >= assign_threshold)
+min_group_size    = 3             # a new group needs at least this many videos
+max_group_size    = 150           # a bigger group is split in two
+
 [players]
 # "default" opens files with the Windows default app for their type;
 # or give the full path to a player executable.

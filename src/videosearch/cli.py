@@ -334,8 +334,12 @@ def cmd_rescan(args: argparse.Namespace) -> int:
     setup_logging(cfg, False)
     lock = job_lock(cfg.folders.data, "rescan")
     con = db.connect(cfg.folders.db_path)
+    again = None
     try:
         r = rescan(cfg, con)
+        if r.rematched or r.new_duplicates or r.restored:     # the user's moves are known now
+            from . import groups
+            again = groups.update_quietly(cfg, con)
     finally:
         con.close()
         lock.release()
@@ -344,6 +348,8 @@ def cmd_rescan(args: argparse.Namespace) -> int:
           f"{r.new_duplicates}, unindexed {r.unindexed}")
     print(f"read {r.hashed} file(s) to hash them, {r.skipped_recent} skipped (changed too "
           f"recently), {r.seconds:.1f} s")
+    if again is not None and again.moved:
+        print(f"automatic grouping moved {again.moved} file(s) (`videosearch regroup` shows how)")
     if args.verbose:
         for old, new in r.moved:
             print(f"  moved: {old} -> {new}")
@@ -355,6 +361,44 @@ def cmd_rescan(args: argparse.Namespace) -> int:
         print(f"  unindexed: {path}")
     if r.unindexed_paths:
         print("unindexed files are not in the index; move them to the inbox to ingest them")
+    return 0
+
+
+def cmd_regroup(args: argparse.Namespace) -> int:
+    from . import groups
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, False)
+    if not cfg.groups.enabled:
+        print("automatic grouping is turned off ([groups] enabled = false); nothing to do")
+        return 0
+    lock = job_lock(cfg.folders.data, "regroup")
+    con = db.connect(cfg.folders.db_path)
+    try:
+        r = groups.run(cfg, con, dry_run=args.dry_run)
+    finally:
+        con.close()
+        lock.release()
+    verb = "would move" if args.dry_run else "moved"
+    print(f"{r.videos} video(s) in {r.groups} group folder(s): {verb} {r.moved} file(s) "
+          f"({r.copies_moved} copies of originals, {r.to_unsorted} to the unsorted folder), "
+          f"{r.new_groups} new group(s), {r.splits} split(s)"
+          + ("" if args.dry_run else f", {r.removed_folders} empty folder(s) removed")
+          + f"; {r.failed} failed; {r.seconds:.1f} s")
+    for g in r.new_group_list:
+        print(f"  new group: {g['name']} ({g['size']} videos)")
+    for g in r.split_list:
+        print(f"  split: {g['from']} -> {g['to']} ({g['size']} videos)")
+    if args.verbose:
+        for m in r.moves:
+            print(f"  {m['reason']}: {m['file']}: {m['from'] or '(library)'} -> {m['to']}")
+        for name in r.removed_list:
+            print(f"  removed empty folder: {name}")
+    for f in r.failures:
+        print(f"  failed: {f}")
+    if args.dry_run:
+        print("dry run: no file or database record was changed")
     return 0
 
 
@@ -659,6 +703,13 @@ def build_parser() -> argparse.ArgumentParser:
     rsc.add_argument("-v", "--verbose", action="store_true", help="list moved, missing and new "
                                                                  "duplicate files")
     rsc.set_defaults(func=cmd_rescan)
+
+    rg = sub.add_parser("regroup", help="sort library videos into group subfolders by similarity "
+                                        "(moves files; see [groups] in the config)")
+    rg.add_argument("--dry-run", action="store_true", help="show the planned moves, new groups "
+                                                           "and splits; change nothing")
+    rg.add_argument("-v", "--verbose", action="store_true", help="list every move")
+    rg.set_defaults(func=cmd_regroup)
 
     fm = sub.add_parser("forget-missing", help="remove the videos flagged missing by a rescan from "
                                                "the index (and their thumbnails and index data); "

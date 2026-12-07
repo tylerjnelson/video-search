@@ -164,6 +164,21 @@ MIGRATIONS: list[str] = [
         embed_at TEXT    NOT NULL           -- the embed run this video was compared for
     );
     """,
+    # 5 -> 6: automatic grouping into subfolders. `group_locked` is set when the user moved the file
+    # into a group folder (never moved automatically after that); `group_moves` logs the moves
+    # the program made (folder names relative to the library; '' is the library folder itself).
+    """
+    ALTER TABLE videos ADD COLUMN group_locked INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE group_moves (
+        id          INTEGER PRIMARY KEY,
+        video_id    INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+        from_folder TEXT    NOT NULL,
+        to_folder   TEXT    NOT NULL,
+        reason      TEXT    NOT NULL,
+        moved_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    );
+    CREATE INDEX group_moves_video ON group_moves(video_id);
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

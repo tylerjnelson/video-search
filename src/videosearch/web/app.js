@@ -548,7 +548,33 @@
     });
   }
 
+  function loadGroupMoves() {
+    var box = $("moves-list");
+    return api("/api/groups/moves?limit=50").then(function (d) {
+      clear(box);
+      if (!d.moves.length) {
+        box.appendChild(h("p", { class: "empty" }, d.enabled ? "No moves yet." : "Automatic grouping is turned off."));
+        return;
+      }
+      var tbody = h("tbody");
+      d.moves.forEach(function (m) {
+        tbody.appendChild(h("tr", null,
+          h("td", null, fmtDate(m.moved_at)),
+          h("td", { class: "pathline" }, m.windows_path),
+          h("td", null, (m.from_folder || "(library folder)") + " → " + m.to_folder),
+          h("td", null, m.reason)));
+      });
+      box.appendChild(h("table", null,
+        h("thead", null, h("tr", null, h("th", null, "When"), h("th", null, "File"),
+                           h("th", null, "Folder"), h("th", null, "Why"))), tbody));
+    }, function (e) {
+      clear(box);
+      box.appendChild(h("p", { class: "msg err" }, "Could not load group moves: " + e.message));
+    });
+  }
+
   function loadManage() {
+    loadGroupMoves();
     loadNearDuplicates();
     loadExactDuplicates();
     loadMissing().then(function () {
@@ -592,7 +618,7 @@
 
   function updateControls() {
     var busy = state.running || state.external;
-    ["btn-ingest", "btn-upgrade", "btn-rescan", "btn-neardup", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
+    ["btn-ingest", "btn-upgrade", "btn-rescan", "btn-neardup", "btn-regroup", "btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"]
       .forEach(function (id) { $(id).disabled = busy; });
     $("job-badge").hidden = !busy;
     $("job-badge").textContent = state.running ? "running" : "busy";
@@ -730,8 +756,38 @@
     list("Unindexed (move them to the inbox to ingest them)", rep.unindexed, function (p) { return p; });
   }
 
+  function renderRegroup(job) {
+    var box = $("regroup-result");
+    clear(box);
+    if (!job || job.kind !== "regroup") { box.hidden = true; return; }
+    box.hidden = false;
+    box.appendChild(h("h3", null, "Regroup result"));
+    if (job.status !== "done" || !job.counts) {
+      box.appendChild(h("p", { class: "msg err" }, "Regroup " + job.status + (job.error ? ": " + job.error : "")));
+      return;
+    }
+    var c = job.counts, rep = job.report || {};
+    box.appendChild(statsList([
+      ["Videos looked at", c.videos], ["Files moved", c.moved], ["New groups", c.new_groups],
+      ["Splits", c.splits], ["Moved to unsorted", c.to_unsorted], ["Copies that followed", c.copies_moved],
+      ["Empty folders removed", c.removed_folders], ["Failed (retried next run)", c.failed],
+      ["Time", c.seconds + " s"]]));
+    function list(title, items, fmt) {
+      if (!items || !items.length) return;
+      box.appendChild(h("h4", null, title));
+      var ul = h("ul", { class: "pathlist" });
+      items.forEach(function (it) { ul.appendChild(h("li", { class: "pathline" }, fmt(it))); });
+      box.appendChild(ul);
+    }
+    list("New groups", rep.new_groups, function (g) { return g.name + " (" + g.size + " videos)"; });
+    list("Splits", rep.splits, function (g) { return g.from + " → " + g.to + " (" + g.size + " videos)"; });
+    list("Moved", rep.moves, function (m) { return m.path + "  (" + m.reason + ")"; });
+    list("Failed", rep.failed, function (x) { return x; });
+  }
+
   function onJobFinished() {
-    api("/api/jobs/current").then(function (cur) { renderRescan(cur.job); }, function () {});
+    api("/api/jobs/current").then(function (cur) { renderRescan(cur.job); renderRegroup(cur.job); }, function () {});
+    loadGroupMoves();
     loadJobList();
     loadLanguages();
     runSearch(true);
@@ -801,6 +857,7 @@
       startJob("/api/ingest", jobOptions());
     });
     $("btn-upgrade").addEventListener("click", function () { startJob("/api/upgrade", jobOptions()); });
+    $("btn-regroup").addEventListener("click", function () { startJob("/api/regroup", {}); });
     $("btn-rescan").addEventListener("click", function () { startJob("/api/rescan", {}); });
     $("btn-neardup").addEventListener("click", function () { startJob("/api/neardup", {}); });
     ["btn-backfill-audio", "btn-backfill-caption", "btn-backfill-embed"].forEach(function (id) {
