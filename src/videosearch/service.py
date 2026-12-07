@@ -281,7 +281,11 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             origin = request.headers.get("origin")
             if origin is not None and origin.lower() not in allowed_origins:
                 return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            # Page assets: revalidate every time (ETag), so an update is picked up at once.
+            response.headers.setdefault("cache-control", "no-cache")
+        return response
 
     # ---- lookups
 

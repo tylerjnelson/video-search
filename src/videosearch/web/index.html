@@ -2,10 +2,89 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>video-search</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video search</title>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#2563eb">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<h1>video-search</h1>
-<p>The service is running. The search page is not built yet; the JSON API is under <code>/api/</code> (for example <a href="/api/status">/api/status</a>).</p>
+<header class="top">
+  <h1 class="brand">Video search</h1>
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button type="button" role="tab" id="tab-search" data-tab="search" aria-selected="true" aria-controls="view-search">Search</button>
+    <button type="button" role="tab" id="tab-duplicates" data-tab="duplicates" aria-selected="false" aria-controls="view-duplicates">Duplicates</button>
+    <button type="button" role="tab" id="tab-ingest" data-tab="ingest" aria-selected="false" aria-controls="view-ingest">Ingest <span id="job-badge" class="badge badge-live" hidden>running</span></button>
+  </nav>
+</header>
+
+<main>
+  <section id="view-search" role="tabpanel" aria-labelledby="tab-search">
+    <form id="search-form" class="searchbar" role="search" autocomplete="off">
+      <label class="sr-only" for="q">Search query</label>
+      <input id="q" name="q" type="search" placeholder="Describe a scene, a quote, or on-screen text" autofocus>
+      <label class="sr-only" for="lang">Language</label>
+      <select id="lang" name="lang"><option value="">All languages</option></select>
+      <label class="sr-only" for="count">Number of results</label>
+      <select id="count" name="n">
+        <option value="10">10</option>
+        <option value="20" selected>20</option>
+        <option value="50">50</option>
+      </select>
+      <button type="submit" class="primary">Search</button>
+    </form>
+    <p id="search-info" class="muted" role="status"></p>
+    <div id="results"></div>
+  </section>
+
+  <section id="view-duplicates" role="tabpanel" aria-labelledby="tab-duplicates" hidden>
+    <h2>Duplicates</h2>
+    <p class="muted">Files whose content is identical. The original is the copy shown in search results.</p>
+    <div id="dup-list"></div>
+  </section>
+
+  <section id="view-ingest" role="tabpanel" aria-labelledby="tab-ingest" hidden>
+    <h2>Ingest</h2>
+    <div id="job-box" class="panel" hidden></div>
+    <div class="grid2">
+      <div class="panel">
+        <h3>Inbox</h3>
+        <div id="inbox-stats"></div>
+      </div>
+      <div class="panel">
+        <h3>Library</h3>
+        <div id="library-stats"></div>
+      </div>
+    </div>
+    <form id="ingest-form" class="panel">
+      <h3>Run</h3>
+      <div class="fields">
+        <label>Limit (files)
+          <input id="opt-limit" type="number" min="0" step="1" placeholder="default">
+        </label>
+        <label>Stop at
+          <input id="opt-until" type="time">
+        </label>
+        <label class="check"><input id="opt-skip" type="checkbox"> Skip captions</label>
+      </div>
+      <div class="actions">
+        <button type="submit" id="btn-ingest" class="primary">Ingest now</button>
+        <button type="button" id="btn-backfill-embed" data-stage="embed">Back-fill embeddings</button>
+        <button type="button" id="btn-backfill-caption" data-stage="caption">Back-fill captions</button>
+      </div>
+      <p id="ingest-msg" class="msg" role="status"></p>
+      <p class="muted small">Limit 0 means no limit. The limit and stop time also apply to back-fills.</p>
+    </form>
+    <div class="panel">
+      <h3>Recent jobs</h3>
+      <div id="job-list"></div>
+    </div>
+  </section>
+</main>
+
+<script src="/util.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

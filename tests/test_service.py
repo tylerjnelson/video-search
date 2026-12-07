@@ -154,11 +154,60 @@ def test_video_missing_file_and_unknown_id(cfg, lib):
     assert client.get("/api/video/99999").status_code == 404
 
 
-def test_static_placeholder_page(cfg):
+WEB = Path(__file__).resolve().parent.parent / "src" / "videosearch" / "web"
+
+
+def test_web_page_and_assets_are_served(cfg):
     client, _ = make_client(cfg)
-    r = client.get("/")
-    assert r.status_code == 200 and "video-search" in r.text
+    types = {"/": "text/html", "/index.html": "text/html", "/app.js": "javascript",
+             "/util.js": "javascript", "/style.css": "text/css",
+             "/manifest.webmanifest": "manifest+json", "/icon.svg": "image/svg+xml"}
+    for url, kind in types.items():
+        r = client.get(url)
+        assert r.status_code == 200, url
+        assert kind in r.headers["content-type"], (url, r.headers["content-type"])
+        assert r.headers["cache-control"] == "no-cache", url  # updates show without a hard reload
+    assert "<title>Video search</title>" in client.get("/").text
     assert client.get("/api/nope").status_code == 404
+    assert client.get("/nope.js").status_code == 404
+
+
+def test_manifest_is_valid_json_with_local_icons(cfg):
+    client, _ = make_client(cfg)
+    m = client.get("/manifest.webmanifest").json()
+    assert m["name"] and m["start_url"] == "/" and m["display"] == "standalone"
+    assert m["icons"]
+    for icon in m["icons"]:
+        assert client.get(icon["src"]).status_code == 200
+
+
+def test_html_references_only_local_assets(cfg):
+    import re
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    refs = re.findall(r'(?:src|href|action)="([^"]*)"', html)
+    assert refs
+    client, _ = make_client(cfg)
+    for ref in refs:
+        assert ref.startswith("/") and not ref.startswith("//"), ref   # same-origin paths only
+        assert client.get(ref).status_code == 200, ref
+    assert not re.search(r"https?://", html)
+    for name in ("app.js", "util.js", "style.css"):
+        assert not re.search(r"https?://(?!localhost)", (WEB / name).read_text(encoding="utf-8")), name
+    # untrusted text must never reach innerHTML
+    assert "innerHTML" not in (WEB / "app.js").read_text(encoding="utf-8").replace("never innerHTML", "")
+
+
+def test_web_assets_are_in_the_package():
+    for name in ("index.html", "app.js", "util.js", "style.css", "manifest.webmanifest", "icon.svg"):
+        assert (WEB / name).is_file(), name
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_js_syntax_and_helpers():
+    import subprocess
+    for name in ("app.js", "util.js"):
+        subprocess.run(["node", "--check", str(WEB / name)], check=True)
+    subprocess.run(["node", str(Path(__file__).parent / "web_util_check.js")], check=True)
 
 
 # ------------------------------------------------------------------ open actions

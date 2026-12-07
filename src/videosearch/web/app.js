@@ -1,0 +1,615 @@
+/* Video search page. Plain JS, no build step. All text from the API (file names,
+   transcripts, OCR, captions) is untrusted: it is only ever put into the page with
+   textContent or setAttribute, never innerHTML. */
+(function () {
+  "use strict";
+
+  var U = window.VSUtil;
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ------------------------------------------------------------------ helpers
+
+  /* h("div", {class: "x", onclick: fn}, child, "text", ...) */
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v == null || v === false) return;
+        if (k.slice(0, 2) === "on") el.addEventListener(k.slice(2), v);
+        else if (k === "text") el.textContent = v;
+        else el.setAttribute(k, v === true ? "" : v);
+      });
+    }
+    function add(c) {
+      if (c == null || c === false) return;
+      if (Array.isArray(c)) { c.forEach(add); return; }
+      el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    for (var i = 2; i < arguments.length; i++) add(arguments[i]);
+    return el;
+  }
+
+  function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+
+  function errorText(body, status) {
+    var d = body && body.detail;
+    if (Array.isArray(d)) {
+      return d.map(function (e) { return (e && e.msg) || JSON.stringify(e); }).join("; ");
+    }
+    if (typeof d === "string") return d;
+    return "HTTP " + status;
+  }
+
+  /* Fetch JSON; throws Error(message) with .status on failure. */
+  function api(path, opts) {
+    return fetch(path, opts).then(function (r) {
+      return r.json().catch(function () { return null; }).then(function (body) {
+        if (!r.ok) {
+          var e = new Error(errorText(body, r.status));
+          e.status = r.status;
+          throw e;
+        }
+        return body;
+      });
+    }, function () {
+      throw new Error("the service is not reachable");
+    });
+  }
+
+  function post(path, body) {
+    var opts = { method: "POST" };
+    if (body !== undefined) {
+      opts.headers = { "Content-Type": "application/json" };
+      opts.body = JSON.stringify(body);
+    }
+    return api(path, opts);
+  }
+
+  function setMsg(el, text, kind) {
+    el.textContent = text || "";
+    el.className = "msg" + (kind ? " " + kind : "");
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).catch(function () { return legacyCopy(text); });
+    }
+    return legacyCopy(text);
+  }
+
+  function legacyCopy(text) {
+    return new Promise(function (resolve, reject) {
+      var ta = h("textarea", { "aria-hidden": "true", style: "position:fixed;left:-9999px;top:0" });
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      if (ok) resolve(); else reject(new Error("copy is not allowed here"));
+    });
+  }
+
+  // ------------------------------------------------------------------ action buttons
+
+  /* Open / Open at / Show in Explorer / Copy path, with one inline status line. */
+  function makeActions(o) {
+    var msg = h("p", { class: "msg", role: "status" });
+    function run(label, fn) {
+      setMsg(msg, label + "…");
+      fn().then(function (okText) { setMsg(msg, okText, "ok"); },
+                function (e) { setMsg(msg, e.message, "err"); });
+    }
+    var buttons = [];
+    buttons.push(h("button", { type: "button", onclick: function () {
+      run("Opening", function () {
+        return post("/api/open/" + o.videoId).then(function () { return "Opened in the default player."; });
+      });
+    } }, "Open"));
+    if (o.clipId != null) {
+      buttons.push(h("button", { type: "button", onclick: function () {
+        run("Opening in VLC", function () {
+          return post("/api/open_at/" + o.clipId + "?t=" + encodeURIComponent(o.start))
+            .then(function () { return "Opened at " + U.fmtTime(o.start) + "."; });
+        });
+      } }, "Open at " + U.fmtTime(o.start)));
+    }
+    buttons.push(h("button", { type: "button", onclick: function () {
+      run("Opening Explorer", function () {
+        return post("/api/explorer/" + o.videoId).then(function () { return "Shown in Explorer."; });
+      });
+    } }, "Show in Explorer"));
+    buttons.push(h("button", { type: "button", onclick: function () {
+      run("Copying", function () {
+        return api("/api/path/" + o.videoId).then(function (p) {
+          var text = p.windows_path || p.path;
+          return copyText(text).then(function () {
+            return (p.exists ? "Path copied." : "Path copied (the file is no longer there).");
+          });
+        });
+      });
+    } }, "Copy path"));
+    return h("div", null, h("div", { class: "actions" }, buttons), msg);
+  }
+
+  // ------------------------------------------------------------------ preview
+
+  var activePreview = null;   // only one preview plays at a time
+
+  function makePreview(r, startAt) {
+    var box = h("div", { class: "media" });
+    var thumbBtn = h("button", { type: "button", class: "thumb-btn",
+      "aria-label": "Play preview of " + r.file_name + " at " + U.fmtTime(startAt) });
+    if (r.thumbnail) {
+      var img = h("img", { src: r.thumbnail, alt: "", loading: "lazy" });
+      img.addEventListener("error", function () {
+        clear(thumbBtn);
+        thumbBtn.appendChild(h("div", { class: "noimg" }, "no thumbnail"));
+      });
+      thumbBtn.appendChild(img);
+    } else {
+      thumbBtn.appendChild(h("div", { class: "noimg" }, "no thumbnail"));
+    }
+    thumbBtn.appendChild(h("span", { class: "play", "aria-hidden": "true" }, "▶ " + U.fmtTime(startAt)));
+    box.appendChild(thumbBtn);
+
+    var st = { video: null, pinned: false, timer: null, closeBtn: null, note: null };
+
+    function stop() {
+      clearTimeout(st.timer);
+      if (st.video) { st.video.pause(); st.video.removeAttribute("src"); st.video.load(); st.video.remove(); }
+      if (st.closeBtn) st.closeBtn.remove();
+      if (st.note) st.note.remove();
+      st.video = st.closeBtn = st.note = null;
+      st.pinned = false;
+      thumbBtn.hidden = false;
+      if (activePreview === api_) activePreview = null;
+    }
+
+    function fail() {
+      if (!st.video || st.note) return;
+      st.note = h("div", { class: "pv-msg", role: "status" }, "Preview not available — use Open.");
+      box.appendChild(st.note);
+    }
+
+    function pin() {
+      st.pinned = true;
+      st.video.controls = true;
+      st.video.muted = false;
+      var p = st.video.play();
+      if (p && p.catch) p.catch(function () {});
+      if (!st.closeBtn) {
+        st.closeBtn = h("button", { type: "button", class: "close", "aria-label": "Close preview",
+          style: "position:absolute;top:.3rem;right:.3rem", onclick: stop }, "×");
+        box.appendChild(st.closeBtn);
+      }
+    }
+
+    function begin(t, pinned) {
+      if (activePreview && activePreview !== api_) activePreview.stop();
+      activePreview = api_;
+      if (!st.video) {
+        var v = h("video", { preload: "auto", playsinline: true });
+        v.muted = true;
+        v.addEventListener("error", fail);
+        v.addEventListener("loadedmetadata", function () { if (v.videoWidth === 0) fail(); });
+        v.addEventListener("click", function () { if (!st.pinned) pin(); });
+        v.src = r.video_url + "#t=" + t;
+        st.video = v;
+        thumbBtn.hidden = true;
+        box.insertBefore(v, box.firstChild);
+        var p = v.play();
+        if (p && p.catch) p.catch(function () {});
+      } else {
+        st.video.currentTime = t;
+        var q = st.video.play();
+        if (q && q.catch) q.catch(function () {});
+      }
+      if (pinned) pin();
+    }
+
+    var api_ = {
+      stop: stop,
+      seek: function (t) { begin(t, true); },
+    };
+
+    thumbBtn.addEventListener("click", function () { begin(startAt, true); });
+    box.addEventListener("mouseenter", function () {
+      if (st.video || !window.matchMedia("(hover: hover)").matches) return;
+      st.timer = setTimeout(function () { begin(startAt, false); }, 300);
+    });
+    box.addEventListener("mouseleave", function () {
+      clearTimeout(st.timer);
+      if (st.video && !st.pinned) stop();
+    });
+    return { el: box, seek: api_.seek };
+  }
+
+  // ------------------------------------------------------------------ results
+
+  function highlightEl(tag, cls, text) {
+    var el = h(tag, { class: cls });
+    U.highlightParts(text).forEach(function (p) {
+      el.appendChild(p.mark ? h("mark", null, p.text) : document.createTextNode(p.text));
+    });
+    return el;
+  }
+
+  function renderResult(r) {
+    var preview = makePreview(r, r.start);
+    var title = h("div", { class: "title" },
+      h("span", { class: "fname" }, r.file_name),
+      h("span", { class: "time" }, U.fmtRange(r.start, r.end)));
+
+    var meta = h("div", { class: "meta" });
+    if (r.speech_lang) meta.appendChild(h("span", { class: "badge", title: "Speech language" }, "speech: " + r.speech_lang));
+    if (r.text_lang) meta.appendChild(h("span", { class: "badge", title: "On-screen text language" }, "text: " + r.text_lang));
+    if (r.has_duplicates) {
+      var names = (r.duplicates || []).map(function (d) { return d.file_name || d.path; }).join(", ");
+      meta.appendChild(h("span", { class: "badge badge-dup", title: "Exact copies: " + names },
+        "Duplicate ×" + (r.duplicates || []).length));
+    }
+    meta.appendChild(h("span", { class: "score", title: "Fused rank score" }, Number(r.score).toFixed(4)));
+
+    var body = h("div", { class: "body" }, title, meta);
+    // A snippet cut from the caption would repeat it: show the caption once, highlighted.
+    var captionMarked = U.markIn(r.caption, r.snippet);
+    if (captionMarked != null) {
+      body.appendChild(highlightEl("p", "caption", captionMarked));
+    } else {
+      if (r.caption) body.appendChild(h("p", { class: "caption" }, r.caption));
+      if (r.snippet) body.appendChild(highlightEl("p", "snippet", r.snippet));
+    }
+
+    var more = r.more_matches || [];
+    if (r.more_total > 0 || more.length) {
+      var total = Math.max(r.more_total || 0, more.length);
+      var list = h("ul");
+      more.forEach(function (m) {
+        list.appendChild(h("li", null,
+          h("button", { type: "button", class: "link", onclick: function () { preview.seek(m.start); } },
+            U.fmtRange(m.start, m.end)),
+          h("button", { type: "button", onclick: function (ev) {
+            var out = ev.target.parentNode.querySelector(".msg");
+            setMsg(out, "Opening in VLC…");
+            post("/api/open_at/" + m.clip_id + "?t=" + encodeURIComponent(m.start)).then(
+              function () { setMsg(out, "Opened.", "ok"); },
+              function (e) { setMsg(out, e.message, "err"); });
+          } }, "Open at " + U.fmtTime(m.start)),
+          h("span", { class: "msg", role: "status" })));
+      });
+      var summary = "+" + total + " more match" + (total === 1 ? "" : "es") + " in this video";
+      body.appendChild(h("details", { class: "more" }, h("summary", null, summary), list));
+    }
+
+    body.appendChild(makeActions({ videoId: r.video_id, clipId: r.clip_id, start: r.start }));
+    return h("article", { class: "result" }, preview.el, body);
+  }
+
+  // ------------------------------------------------------------------ search
+
+  var lastKey = null;
+  var searchSeq = 0;
+
+  function currentParams() {
+    var p = new URLSearchParams(location.search);
+    return { q: p.get("q") || "", lang: p.get("lang") || "", n: p.get("n") || "20" };
+  }
+
+  function syncForm(p) {
+    $("q").value = p.q;
+    if (p.lang && !Array.prototype.some.call($("lang").options, function (o) { return o.value === p.lang; })) {
+      $("lang").appendChild(h("option", { value: p.lang }, p.lang));
+    }
+    $("lang").value = p.lang;
+    $("count").value = ["10", "20", "50"].indexOf(p.n) >= 0 ? p.n : "20";
+  }
+
+  function runSearch(force) {
+    var p = currentParams();
+    var key = [p.q, p.lang, p.n].join("\u0000");
+    if (!force && key === lastKey) return;
+    lastKey = key;
+    var info = $("search-info"), out = $("results");
+    if (!p.q.trim()) {
+      searchSeq++;
+      info.textContent = "";
+      clear(out);
+      return;
+    }
+    var seq = ++searchSeq;
+    info.textContent = "Searching…";
+    var qs = new URLSearchParams({ q: p.q, n: p.n });
+    if (p.lang) qs.set("lang", p.lang);
+    api("/api/search?" + qs.toString()).then(function (data) {
+      if (seq !== searchSeq) return;
+      if (activePreview) activePreview.stop();
+      clear(out);
+      var res = data.results || [];
+      info.textContent = res.length
+        ? res.length + " video" + (res.length === 1 ? "" : "s") + " · " +
+          Math.round((data.timings_ms && data.timings_ms.total) || 0) + " ms (" + data.device + ")"
+        : "No matches.";
+      res.forEach(function (r) { out.appendChild(renderResult(r)); });
+    }, function (e) {
+      if (seq !== searchSeq) return;
+      clear(out);
+      info.textContent = "Search failed: " + e.message;
+    });
+  }
+
+  function submitSearch(ev) {
+    ev.preventDefault();
+    var p = new URLSearchParams();
+    var q = $("q").value.trim();
+    if (q) p.set("q", q);
+    if ($("lang").value) p.set("lang", $("lang").value);
+    if ($("count").value !== "20") p.set("n", $("count").value);
+    var qs = p.toString();
+    history.pushState(null, "", location.pathname + (qs ? "?" + qs : ""));
+    lastKey = null;
+    route();
+  }
+
+  function loadLanguages() {
+    return api("/api/languages").then(function (d) {
+      var sel = $("lang"), keep = sel.value || currentParams().lang;
+      clear(sel);
+      sel.appendChild(h("option", { value: "" }, "All languages"));
+      (d.languages || []).forEach(function (l) {
+        sel.appendChild(h("option", { value: l.lang }, l.lang + " (" + l.videos + ")"));
+      });
+      syncForm(Object.assign(currentParams(), { lang: keep }));
+    }, function () { /* the filter stays at "All languages" */ });
+  }
+
+  // ------------------------------------------------------------------ duplicates
+
+  function loadDuplicates() {
+    var box = $("dup-list");
+    api("/api/duplicates").then(function (d) {
+      clear(box);
+      if (!d.groups.length) { box.appendChild(h("p", { class: "empty" }, "No duplicates recorded.")); return; }
+      d.groups.forEach(function (g) {
+        var grp = h("div", { class: "dupgroup" },
+          h("h3", null, g.original.file_name + " — " + (g.copies.length + 1) + " files"));
+        [{ f: g.original, label: "original" }].concat(g.copies.map(function (c) { return { f: c, label: "copy" }; }))
+          .forEach(function (it) {
+            grp.appendChild(h("div", { class: "dupitem" },
+              h("div", null, h("strong", null, it.f.file_name), " ", h("span", { class: "badge" }, it.label)),
+              h("div", { class: "pathline" }, it.f.path),
+              makeActions({ videoId: it.f.video_id })));
+          });
+        box.appendChild(grp);
+      });
+    }, function (e) {
+      clear(box);
+      box.appendChild(h("p", { class: "msg err" }, "Could not load duplicates: " + e.message));
+    });
+  }
+
+  // ------------------------------------------------------------------ ingest panel
+
+  var state = { running: false, external: false, missing: null };
+
+  function statsList(rows) {
+    var dl = h("dl", { class: "stats" });
+    rows.forEach(function (r) { dl.appendChild(h("dt", null, r[0])); dl.appendChild(h("dd", null, String(r[1]))); });
+    return dl;
+  }
+
+  function renderStatus(s) {
+    var ib = s.inbox, lib = s.library, miss = s.missing;
+    var inbox = $("inbox-stats"), libEl = $("library-stats");
+    clear(inbox); clear(libEl);
+    inbox.appendChild(statsList([
+      ["Ready to ingest", ib.ready], ["Still copying", ib.waiting], ["In _failed", ib.failed]]));
+    libEl.appendChild(statsList([
+      ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
+      ["Clips", lib.clips], ["Searchable clips", lib.searchable_clips],
+      ["Missing embeddings", miss.embeddings.videos + " videos, " + miss.embeddings.clips + " clips"],
+      ["Missing captions", miss.captions.videos + " videos"],
+      ["Query model", (s.model.loaded ? "loaded" : "not loaded") + " (" + s.model.device + ")"]]));
+    state.missing = miss;
+    state.external = !!(s.job && s.job.external);
+    $("btn-backfill-embed").textContent = "Back-fill embeddings (" + miss.embeddings.videos + ")";
+    $("btn-backfill-caption").textContent = "Back-fill captions (" + miss.captions.videos + ")";
+    updateControls();
+  }
+
+  function updateControls() {
+    var busy = state.running || state.external;
+    ["btn-ingest", "btn-backfill-embed", "btn-backfill-caption"].forEach(function (id) { $(id).disabled = busy; });
+    $("job-badge").hidden = !busy;
+    $("job-badge").textContent = state.running ? "running" : "busy";
+  }
+
+  var jobUI = null;
+
+  function renderJob(cur) {
+    var box = $("job-box");
+    var job = cur.job;
+    state.running = !!cur.running;
+    var show = state.running || state.external;
+    box.hidden = !show;
+    if (!show) { updateControls(); return; }
+    if (!jobUI) {
+      jobUI = {
+        title: h("div", { class: "job-line" }),
+        bar: h("progress", { max: "1", value: "0" }),
+        stage: h("div", { class: "job-line" }),
+        file: h("div", { class: "job-line muted" }),
+        stop: h("button", { type: "button", onclick: function () {
+          jobUI.stop.disabled = true;
+          post("/api/jobs/stop").then(function () { tick(); }, function (e) {
+            setMsg($("ingest-msg"), "Stop failed: " + e.message, "err");
+          });
+        } }, "Stop"),
+      };
+      box.appendChild(h("h3", null, "Job in progress"));
+      [jobUI.title, jobUI.bar, jobUI.stage, jobUI.file, jobUI.stop].forEach(function (e) { box.appendChild(e); });
+    }
+    if (!state.running) {
+      jobUI.title.textContent = "A job started from the command line is running. Controls are locked until it ends.";
+      jobUI.bar.hidden = jobUI.stage.hidden = jobUI.file.hidden = jobUI.stop.hidden = true;
+      updateControls();
+      return;
+    }
+    jobUI.bar.hidden = jobUI.stage.hidden = jobUI.file.hidden = jobUI.stop.hidden = false;
+    var elapsed = (Date.now() - Date.parse(job.started)) / 1000;
+    jobUI.title.textContent = job.kind + " · elapsed " + U.fmtElapsed(elapsed) +
+      (job.until ? " · stops at " + new Date(job.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+    if (job.files_total > 0) { jobUI.bar.max = job.files_total; jobUI.bar.value = job.files_done; }
+    else { jobUI.bar.removeAttribute("value"); }
+    jobUI.stage.textContent = (job.stage ? "Stage: " + job.stage : "Starting…") +
+      (job.files_total > 0 ? " · " + job.files_done + " / " + job.files_total + " files" : "");
+    jobUI.file.textContent = job.current_file ? "Current: " + job.current_file : "";
+    jobUI.stop.disabled = !!job.stopping;
+    jobUI.stop.textContent = job.stopping ? "Stopping after the current file…" : "Stop";
+    updateControls();
+  }
+
+  function fmtCounts(c) {
+    if (!c) return "";
+    return Object.keys(c).filter(function (k) { return c[k] !== null && c[k] !== 0 && c[k] !== ""; })
+      .map(function (k) { return k.replace(/_/g, " ") + ": " + c[k]; }).join(", ");
+  }
+
+  function fmtDate(iso) {
+    var d = iso ? new Date(iso) : null;
+    return d && !isNaN(d) ? d.toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";
+  }
+
+  function loadJobList() {
+    var box = $("job-list");
+    api("/api/jobs?limit=15").then(function (d) {
+      clear(box);
+      if (!d.jobs.length) { box.appendChild(h("p", { class: "empty" }, "No jobs yet.")); return; }
+      var tbody = h("tbody");
+      d.jobs.forEach(function (j) {
+        tbody.appendChild(h("tr", null,
+          h("td", null, "#" + j.id), h("td", null, j.kind),
+          h("td", null, fmtDate(j.started_at)),
+          h("td", { class: "st-" + j.status }, j.status),
+          h("td", null, fmtCounts(j.counts) + (j.error ? (j.counts ? " · " : "") + j.error : ""))));
+      });
+      box.appendChild(h("table", null,
+        h("thead", null, h("tr", null, h("th", null, "Job"), h("th", null, "Kind"), h("th", null, "Started"),
+                           h("th", null, "Status"), h("th", null, "Result"))), tbody));
+    }, function (e) {
+      clear(box);
+      box.appendChild(h("p", { class: "msg err" }, "Could not load jobs: " + e.message));
+    });
+  }
+
+  function startJob(path, body) {
+    var msg = $("ingest-msg");
+    setMsg(msg, "Starting…");
+    post(path, body).then(function (r) {
+      setMsg(msg, "Started " + r.job.kind + ".", "ok");
+      tick();
+    }, function (e) {
+      if (e.status === 409) setMsg(msg, "Busy: " + e.message + ". Wait for it to finish (or stop it) and try again.", "err");
+      else setMsg(msg, "Could not start: " + e.message, "err");
+      tick();
+    });
+  }
+
+  function jobOptions() {
+    var o = {};
+    var lim = $("opt-limit").value.trim();
+    if (lim !== "") o.limit = parseInt(lim, 10);
+    if ($("opt-until").value) o.until = $("opt-until").value;
+    return o;
+  }
+
+  // ------------------------------------------------------------------ polling
+
+  var prevRunning = null, lastStatusAt = 0, pollTimer = null;
+
+  function onJobFinished() {
+    loadJobList();
+    loadLanguages();
+    runSearch(true);
+    loadStatus(true);
+  }
+
+  function loadStatus() {
+    lastStatusAt = Date.now();
+    return api("/api/status").then(renderStatus, function () {});
+  }
+
+  function tick() {
+    clearTimeout(pollTimer);
+    var delay = 4000;
+    api("/api/jobs/current").then(function (cur) {
+      renderJob(cur);
+      var finished = prevRunning === true && !cur.running;
+      prevRunning = !!cur.running;
+      if (finished) onJobFinished();
+      var statusEvery = currentTab() === "ingest" ? 3000 : 10000;
+      if (!finished && Date.now() - lastStatusAt > statusEvery) loadStatus();
+      delay = document.hidden ? 15000 : (cur.running ? 1500 : 4000);
+    }).catch(function () { delay = 6000; }).then(function () {
+      pollTimer = setTimeout(tick, delay);
+    });
+  }
+
+  // ------------------------------------------------------------------ tabs and routing
+
+  function currentTab() {
+    var t = location.hash.replace(/^#/, "");
+    return t === "duplicates" || t === "ingest" ? t : "search";
+  }
+
+  function route() {
+    var tab = currentTab();
+    ["search", "duplicates", "ingest"].forEach(function (t) {
+      $("view-" + t).hidden = t !== tab;
+      $("tab-" + t).setAttribute("aria-selected", t === tab ? "true" : "false");
+    });
+    if (tab === "search") { syncForm(currentParams()); runSearch(false); }
+    else if (tab === "duplicates") loadDuplicates();
+    else { loadStatus(); loadJobList(); }
+  }
+
+  function init() {
+    document.querySelectorAll("[data-tab]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var t = b.getAttribute("data-tab");
+        if (t === "search") {
+          if (location.hash) history.pushState(null, "", location.pathname + location.search);
+          route();
+        } else if (location.hash !== "#" + t) {
+          location.hash = t;   // fires hashchange
+        }
+      });
+    });
+    window.addEventListener("hashchange", route);
+    window.addEventListener("popstate", route);
+    $("search-form").addEventListener("submit", submitSearch);
+    $("lang").addEventListener("change", function () { if ($("q").value.trim()) $("search-form").requestSubmit(); });
+    $("count").addEventListener("change", function () { if ($("q").value.trim()) $("search-form").requestSubmit(); });
+
+    $("ingest-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var o = jobOptions();
+      if ($("opt-skip").checked) o.skip_captions = true;
+      startJob("/api/ingest", o);
+    });
+    ["btn-backfill-embed", "btn-backfill-caption"].forEach(function (id) {
+      $(id).addEventListener("click", function () {
+        var o = jobOptions();
+        o.stage = $(id).getAttribute("data-stage");
+        startJob("/api/backfill", o);
+      });
+    });
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) tick(); });
+
+    loadLanguages().then(function () { route(); });
+    tick();
+  }
+
+  init();
+})();
