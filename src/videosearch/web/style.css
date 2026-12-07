@@ -46,8 +46,8 @@ input, select { background: var(--panel); border: 1px solid var(--border); borde
 
 .result { display: grid; grid-template-columns: 240px 1fr; gap: 1rem; background: var(--panel);
   border: 1px solid var(--border); border-radius: 8px; padding: .75rem; margin-bottom: .75rem; box-shadow: var(--shadow); }
-@media (max-width: 640px) { .result { grid-template-columns: 1fr; } }
-.media { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; overflow: hidden; }
+@media (max-width: 640px) { .result { grid-template-columns: 1fr; } .result > .media { max-width: 24rem; } }
+.media { position: relative; width: 100%; aspect-ratio: 1 / 1; align-self: start; background: #000; border-radius: 6px; overflow: hidden; }
 .media .thumb-btn { display: block; width: 100%; height: 100%; padding: 0; border: 0; background: #000; border-radius: 0; }
 .media img, .media video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
 .media .noimg { display: flex; align-items: center; justify-content: center; height: 100%; color: #9aa5b4; font-size: .85rem; }
