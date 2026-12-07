@@ -765,3 +765,53 @@ def test_display_path_other_paths_use_wslpath_and_fall_back(monkeypatch):
     monkeypatch.setattr(winopen, "to_windows_path", fail)
     assert display_path("/srv/w.mp4") == "/srv/w.mp4"
     winopen._converted.cache_clear()
+
+
+# ------------------------------------------------------------------ failed files
+
+def _failed_file(cfg, name, stage, tb_last, stamp="2026-01-02T03:04:05+00:00"):
+    f = cfg.folders.failed / name
+    f.write_bytes(b"bad")
+    f.with_name(name + ".log").write_text(
+        f"file:  {name}\nstage: {stage}\ntime:  {stamp}\n\nTraceback (most recent call last):\n"
+        f'  File "<you>/x.py", line 1, in run\n    boom()\n{tb_last}\n', encoding="utf-8")
+    return f
+
+
+def test_failed_lists_rows_rowless_files_and_skips_retried(cfg):
+    cfg.folders.failed.mkdir(parents=True, exist_ok=True)
+    con = db.connect(cfg.folders.db_path)
+    f1 = _failed_file(cfg, "one.mp4", "probe", "RuntimeError: ffprobe: no video stream")
+    v = add_video(con, "one.mp4", status="failed", path=str(f1))
+    con.execute("UPDATE videos SET error=? WHERE id=?",
+                ("probe: RuntimeError: ffprobe: no video stream\nmore detail", v))
+    _failed_file(cfg, "two.mkv", "register", "OSError: [Errno 5] read error")   # no row
+    # a failed row whose file was moved back to the inbox: not listed
+    add_video(con, "back.mp4", status="failed", path=str(cfg.folders.failed / "back.mp4"))
+    con.commit()
+    con.close()
+    client, _ = make_client(cfg)
+    d = client.get("/api/failed").json()
+    assert d["count"] == 2
+    by = {x["file_name"]: x for x in d["files"]}
+    assert set(by) == {"one.mp4", "two.mkv"}
+    one = by["one.mp4"]
+    assert one["video_id"] == v and one["stage"] == "probe"
+    assert one["reason"] == "RuntimeError: ffprobe: no video stream"
+    assert one["failed_at"] == "2026-01-02T03:04:05+00:00"
+    assert one["windows_path"] == display_path(str(cfg.folders.failed / "one.mp4"))
+    assert "Traceback" in one["log"] and "Traceback" not in one["reason"]
+    two = by["two.mkv"]
+    assert two["video_id"] is None and two["stage"] == "register"
+    assert two["reason"] == "OSError: [Errno 5] read error"
+
+
+def test_failed_without_log_or_files_and_explorer_by_id(cfg):
+    client, spy = make_client(cfg)
+    assert client.get("/api/failed").json() == {"files": [], "count": 0}
+    (cfg.folders.failed / "x.mp4").write_bytes(b"1")
+    item = client.get("/api/failed").json()["files"][0]
+    assert item["reason"].startswith("unknown") and item["log"] is None
+    assert client.post("/api/failed/" + item["id"] + "/explorer").json() == {"ok": True}
+    assert len(spy.commands) == 1
+    assert client.post("/api/failed/nope/explorer").status_code == 404

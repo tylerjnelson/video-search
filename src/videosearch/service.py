@@ -18,6 +18,7 @@ the client.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import mimetypes
@@ -259,6 +260,78 @@ class BackfillOptions(_Options):
 
 
 # --------------------------------------------------------------------------- app
+
+LOG_KEEP = 10000   # characters of a failure log sent to the page
+
+
+def _failure_reason(text: str) -> str:
+    """One line from a failure log: the exception line after the last traceback frame."""
+    lines = [ln for ln in text.splitlines()]
+    body = lines[lines.index("") + 1:] if "" in lines else lines
+    body = [ln for ln in body if ln.strip()]
+    last_frame = -1
+    for i, ln in enumerate(body):
+        if ln[:1].isspace():
+            last_frame = i
+    cand = [ln for ln in body[last_frame + 1:] if not ln.lstrip().startswith("^")]
+    return (cand[0] if cand else (body[-1] if body else "")).strip()
+
+
+def _parse_failure_log(text: str) -> dict:
+    """Stage, time and one-line reason from a `_failed/<name>.log` (header, blank line, trace)."""
+    head: dict[str, str] = {}
+    for ln in text.splitlines():
+        if not ln.strip():
+            break
+        key, sep, val = ln.partition(":")
+        if sep and key in ("file", "stage", "time"):
+            head[key] = val.strip()
+    return {"stage": head.get("stage"), "time": head.get("time"), "reason": _failure_reason(text)}
+
+
+def _one_line(text: str, limit: int = 300) -> str:
+    line = next((ln.strip() for ln in (text or "").splitlines() if ln.strip()), "")
+    return line if len(line) <= limit else line[:limit - 1] + "\u2026"
+
+
+def failed_items(cfg: Config, con) -> list[dict]:
+    """Files sitting in `<inbox>/_failed`, each with why it failed.
+
+    The file is the source of truth: a `failed` row whose file is no longer there was put back
+    (or removed) and is not listed. A file with no row (registration failed before one existed)
+    is listed from its `.log` alone. The id is a hash of the file name (names are unique there).
+    """
+    rows = {r["path"]: r for r in con.execute(
+        "SELECT id, path, error FROM videos WHERE status='failed'")}
+    out = []
+    for f in video_files(cfg.folders.failed):
+        log_text = ""
+        try:
+            log_text = f.with_name(f.name + ".log").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+        info = _parse_failure_log(log_text) if log_text else {"stage": None, "time": None, "reason": ""}
+        row = rows.get(str(f))
+        stage, reason = info["stage"], info["reason"]
+        if row is not None and row["error"]:
+            # "<stage>: <ExceptionType>: <message>", as recorded by the ingest
+            head, sep, rest = row["error"].partition(": ")
+            if sep and " " not in head:
+                stage = stage or head
+                reason = _one_line(rest)
+            else:
+                reason = _one_line(row["error"])
+        if len(log_text) > LOG_KEEP:
+            log_text = log_text[:500] + "\n...\n" + log_text[-(LOG_KEEP - 504):]
+        out.append({"id": hashlib.sha1(f.name.encode("utf-8", "replace")).hexdigest()[:16],
+                    "file_name": f.name, "path": str(f), "windows_path": display_path(str(f)),
+                    "video_id": row["id"] if row is not None else None,
+                    "stage": stage, "failed_at": info["time"],
+                    "reason": _one_line(reason) or "unknown (no failure log)",
+                    "log": log_text or None, "_file": f})
+    out.sort(key=lambda d: (d["failed_at"] or "", d["file_name"]), reverse=True)
+    return out
+
 
 def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launcher | None = None,
                ingest_factory: IngestFactory = default_ingest_factory,
@@ -506,6 +579,24 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         if not cfg.groups.enabled:
             raise HTTPException(409, "automatic grouping is turned off ([groups] enabled)")
         return start_job("regroup", None, None)
+
+    @app.get("/api/failed")
+    def api_failed():
+        """Files in the `_failed` folder with the stage, time and reason each one failed."""
+        with connect() as con:
+            items = failed_items(cfg, con)
+        for it in items:
+            del it["_file"]
+        return {"files": items, "count": len(items)}
+
+    @app.post("/api/failed/{item_id}/explorer")
+    def api_failed_explorer(item_id: str):
+        with connect() as con:
+            items = failed_items(cfg, con)
+        for it in items:
+            if it["id"] == item_id and it["_file"].is_file():
+                return launch(launcher.show_in_explorer, str(it["_file"]))
+        raise HTTPException(404, "that file is no longer in the failed folder")
 
     @app.get("/api/groups/moves")
     def api_group_moves(limit: int = Query(50, ge=1, le=500)):

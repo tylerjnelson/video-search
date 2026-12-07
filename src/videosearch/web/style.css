@@ -98,3 +98,5 @@ th { color: var(--muted); font-weight: 600; }
 .nearitem { flex: 1 1 18rem; min-width: 0; border-top: 0; }
 .neardup-thumb { display: block; max-width: 100%; max-height: 10rem; border-radius: 4px; margin-bottom: .3rem; }
 .filecard .media { max-width: 20rem; margin-bottom: .3rem; }
+
+.filecard details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; margin: .4rem 0 0; }

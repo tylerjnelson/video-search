@@ -81,6 +81,7 @@ On the command line: `videosearch search "query" [-n 20] [--lang xx] [--all] [--
 - **Possible duplicates:** re-encoded, resized or lightly edited copies of a video. Each pair shows both files; "Not a duplicate" dismisses it for good. Nothing is hidden from search and no file is touched.
 - **Exact duplicates:** each original with its copies.
 - **Deleted:** videos the last rescan did not find. "Forget" (or "Forget all") removes them from the index; video files are never touched.
+- **Failed to ingest:** files in the inbox's `_failed` folder with the stage, time and reason each failed. Fix the cause, then move the file back into the inbox to retry.
 - **Recent group moves:** what automatic grouping moved.
 
 ### 5. Maintenance commands

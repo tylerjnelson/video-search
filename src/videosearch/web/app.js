@@ -548,6 +548,47 @@
     });
   }
 
+  function renderFailedItem(f) {
+    var msg = h("p", { class: "msg", role: "status" });
+    var title = h("div", null, h("strong", null, f.file_name));
+    var when = fmtDate(f.failed_at);
+    var info = (f.stage ? "Failed at " + f.stage : "Failed") + (when ? " · " + when : "");
+    var buttons = [
+      h("button", { type: "button", onclick: function () {
+        setMsg(msg, "Opening Explorer…");
+        post("/api/failed/" + f.id + "/explorer").then(function () { setMsg(msg, "Shown in Explorer.", "ok"); },
+          function (e) { setMsg(msg, e.message, "err"); });
+      } }, "Show in Explorer"),
+      h("button", { type: "button", onclick: function () {
+        copyText(f.windows_path || f.path).then(function () { setMsg(msg, "Path copied.", "ok"); },
+          function (e) { setMsg(msg, e.message, "err"); });
+      } }, "Copy path")];
+    var card = h("div", { class: "dupitem nearitem filecard" }, title,
+      h("div", { class: "muted small" }, info),
+      h("div", null, f.reason),
+      h("div", { class: "pathline" }, f.windows_path || f.path));
+    if (f.log) {
+      card.appendChild(h("details", null, h("summary", null, "Details"), h("pre", { class: "small" }, f.log)));
+    }
+    card.appendChild(h("div", null, h("div", { class: "actions" }, buttons), msg));
+    return card;
+  }
+
+  function loadFailed() {
+    var box = $("failed-list");
+    return api("/api/failed").then(function (d) {
+      clear(box);
+      $("failed-head").textContent = "Failed to ingest" + (d.count ? " (" + d.count + ")" : "");
+      if (!d.files.length) { box.appendChild(h("p", { class: "empty" }, "No failed files")); return; }
+      var row = h("div", { class: "nearrow" });
+      d.files.forEach(function (f) { row.appendChild(renderFailedItem(f)); });
+      box.appendChild(row);
+    }, function (e) {
+      clear(box);
+      box.appendChild(h("p", { class: "msg err" }, "Could not load failed files: " + e.message));
+    });
+  }
+
   function loadGroupMoves() {
     var box = $("moves-list");
     return api("/api/groups/moves?limit=50").then(function (d) {
@@ -574,12 +615,13 @@
   }
 
   function loadManage() {
-    loadGroupMoves();
     loadNearDuplicates();
     loadExactDuplicates();
     loadMissing().then(function () {
       if (location.hash === "#deleted") $("deleted-head").scrollIntoView();
     });
+    loadFailed();
+    loadGroupMoves();
   }
 
   // ------------------------------------------------------------------ ingest panel
