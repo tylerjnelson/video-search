@@ -533,3 +533,130 @@ def test_composed_tr_eval_variants_registered():
     assert ev.VARIANTS["composed_tr"].retrievers == {"vector"}
     assert ev.VARIANTS["composed_tr_hybrid"].retrievers == {"vector", "keyword"}
     assert not {"composed_tr", "composed_tr_hybrid"} & set(ev.DEFAULT_VARIANTS)
+
+
+# ------------------------------------------------------------------ composed_wtr
+
+class FakeTranslator:
+    """Stands in for the multilingual Whisper model: returns fixed translated segments."""
+
+    def __init__(self, segments=(("He greets them.", 0.0, 0.8), ("Thank you.", 0.8, 1.0))):
+        self.segments = segments
+        self.calls = []
+
+    def transcribe(self, audio, **kwargs):
+        from types import SimpleNamespace as NS
+
+        self.calls.append(kwargs)
+        return iter([NS(start=s, end=e, text=" " + t) for t, s, e in self.segments]), \
+            NS(language=kwargs.get("language"), language_probability=1.0)
+
+
+def test_variant_text_composed_wtr():
+    args = ("Hola", "SALE", "Spanish", "fast speech", None, "Two men talk.", None, "Hello.")
+    for name in ("composed_wtr", "composed_wtr_turbo"):
+        assert ex.variant_text(name, *args).splitlines() == [
+            "Description: Two men talk.", "Audio: fast speech", "Speech (Spanish): Hola",
+            "Speech (English translation): Hello.", "On-screen text: SALE"]
+        no_tr = ex.variant_text(name, "Hola", "SALE", "Spanish", "fast speech", None,
+                                "Two men talk.", None, "")
+        assert no_tr == embed.clip_text("Two men talk.", "fast speech", "Hola", "Spanish", "SALE")
+    assert ex.variant_text("composed_wtr", None, None, None, None, None, None, None, "x") == ""
+
+
+@needs_ffmpeg
+def test_speech_wtr_translates_non_english_only_and_splits_by_midpoint(library):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "en")
+    set_lang(con, s1, "ja")
+    fake = FakeTranslator()
+    loads = []
+
+    def factory(name):
+        loads.append(name)
+        return fake
+
+    r = ex.run_speech_wtr(cfg, con, model_factory=factory)
+    assert (r.done, r.failed, r.clips) == (2, 0, 1)
+    assert loads == ["large-v3"] and len(fake.calls) == 1
+    kw = fake.calls[0]
+    assert kw["task"] == "translate" and kw["language"] == "ja" and kw["beam_size"] == 5
+    assert kw["vad_filter"] is False and kw["condition_on_previous_text"] is False
+    assert not kw.get("word_timestamps")
+    sidecars = cfg.folders.sidecars
+    assert ex.load_wtr(sidecars, s0, "composed_wtr") == {0: ""}
+    assert ex.load_wtr(sidecars, s1, "composed_wtr") == {0: "He greets them."}   # stock phrase dropped
+    data = json.loads((sidecars / s1 / "exp" / "speech_wtr_large-v3.json").read_text())
+    assert data["model"] == "large-v3" and data["language"] == "ja" and len(data["segments"]) == 2
+    assert ex.run_speech_wtr(cfg, con, model_factory=factory).done == 0           # resumes
+    assert loads == ["large-v3"]
+
+
+@needs_ffmpeg
+def test_speech_wtr_clip_split_uses_segment_midpoints(library):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "unknown")
+    set_lang(con, s1, "es")
+    con.execute("DELETE FROM clips WHERE video_id=(SELECT id FROM videos WHERE sha256=?)", (s1,))
+    for idx, (a, b) in enumerate(((0.0, 1.0), (1.0, 2.0))):
+        con.execute("INSERT INTO clips (video_id, idx, start_s, end_s, transcript) "
+                    "SELECT id, ?, ?, ?, 'hola' FROM videos WHERE sha256=?", (idx, a, b, s1))
+    con.commit()
+    fake = FakeTranslator((("First.", 0.2, 0.6), ("Straddles.", 0.8, 1.4), ("Last.", 1.5, 1.9)))
+    ex.run_speech_wtr(cfg, con, model_factory=lambda name: fake, whisper_model="large-v3-turbo")
+    out = ex.load_wtr(cfg.folders.sidecars, s1, "composed_wtr_turbo")
+    assert out == {0: "First.", 1: "Straddles. Last."}
+
+
+@needs_ffmpeg
+def test_speech_wtr_english_unknown_and_empty_never_load_the_model(library):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "en")
+    set_lang(con, s1, "unknown")
+
+    def factory(name):
+        raise AssertionError("model must not load")
+
+    r = ex.run_speech_wtr(cfg, con, model_factory=factory)
+    assert (r.done, r.failed, r.clips) == (2, 0, 0)
+    assert ex.load_wtr(cfg.folders.sidecars, s1, "composed_wtr") == {0: ""}
+    set_lang(con, s1, "ja")
+    con.execute("UPDATE clips SET transcript='' WHERE video_id=(SELECT id FROM videos WHERE sha256=?)", (s1,))
+    con.commit()
+    assert ex.run_speech_wtr(cfg, con, force=True, model_factory=factory).failed == 0
+
+
+def test_speech_wtr_rejects_unknown_model():
+    with pytest.raises(ex.ExperimentError):
+        ex.run_speech_wtr(None, None, whisper_model="tiny")
+
+
+@needs_ffmpeg
+def test_embed_composed_wtr(library, fake_embedder, config_file, monkeypatch):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "en")
+    set_lang(con, s1, "ja")
+    assert main(["-c", str(config_file), "experiment", "caption-visual"]) == 0
+    assert ex.run_embed(cfg, con, "composed_wtr", force=True).failed == 2        # no speech_wtr yet
+    fake = FakeTranslator()
+    monkeypatch.setattr("videosearch.transcribe.load_model", lambda name="x": fake)
+    assert main(["-c", str(config_file), "experiment", "speech-wtr"]) == 0
+    assert ex.run_embed(cfg, con, "composed_wtr_turbo", force=True).failed == 2  # turbo file missing
+    fake_embedder.calls.clear()
+    assert ex.run_embed(cfg, con, "composed_wtr", force=True).done == 2
+    texts = [c[2] for c in fake_embedder.calls]
+    assert sum("Speech (English translation): He greets them." in t for t in texts) == 1
+    assert main(["-c", str(config_file), "experiment", "speech-wtr", "--model", "large-v3-turbo"]) == 0
+    assert main(["-c", str(config_file), "experiment", "embed", "--name", "composed_wtr_turbo"]) == 0
+
+
+def test_composed_wtr_eval_variants_registered():
+    names = {"composed_wtr", "composed_wtr_hybrid", "composed_wtr_turbo", "composed_wtr_turbo_hybrid"}
+    assert names <= set(ev.VARIANTS)
+    assert ev.VARIANTS["composed_wtr"].retrievers == {"vector"}
+    assert ev.VARIANTS["composed_wtr_turbo_hybrid"].retrievers == {"vector", "keyword"}
+    assert not names & set(ev.DEFAULT_VARIANTS)

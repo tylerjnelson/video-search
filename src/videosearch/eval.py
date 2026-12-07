@@ -213,6 +213,16 @@ VARIANTS: dict[str, Variant] = {v.name: v for v in (
                         "of non-English speech only"),
     Variant("composed_tr_hybrid", keyword_mode="always", matrix=matrix_loader("composed_tr"),
             description="composed_tr vectors + keyword"),
+    Variant("composed_wtr", retrievers=_VECTOR, matrix=matrix_loader("composed_wtr"),
+            description="vector only; default text plus Whisper large-v3 English translation of "
+                        "non-English speech"),
+    Variant("composed_wtr_hybrid", keyword_mode="always", matrix=matrix_loader("composed_wtr"),
+            description="composed_wtr vectors + keyword"),
+    Variant("composed_wtr_turbo", retrievers=_VECTOR, matrix=matrix_loader("composed_wtr_turbo"),
+            description="vector only; like composed_wtr with the large-v3-turbo translation"),
+    Variant("composed_wtr_turbo_hybrid", keyword_mode="always",
+            matrix=matrix_loader("composed_wtr_turbo"),
+            description="composed_wtr_turbo vectors + keyword"),
 )}
 
 DEFAULT_VARIANTS = ("default", "vector", "hybrid", "keyword", "hybrid_equal")   # the experiments are asked for

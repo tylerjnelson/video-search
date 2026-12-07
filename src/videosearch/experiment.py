@@ -13,6 +13,12 @@ Nothing here touches the default pipeline. Everything is written next to the sid
   language name; skipped for clips without transcript. Sung vocals (audio notes) get a gist of
   the lyrics, marked as such.
 * `speech_tr.json`: an English rendering (at most 2 sentences) of non-English speech only.
+* `speech_wtr_<model>.json`: Whisper's own `translate` task (English text) for non-English speech,
+  from `large-v3` (`speech_wtr_large-v3.json`) or `large-v3-turbo` (`speech_wtr_turbo.json`; that
+  model was not trained to translate, so it is only a comparison). The whole audio track is
+  translated and the segments are split into clips by midpoint; stock-phrase segments are dropped.
+  Videos whose spoken language is English, unknown or without a transcript get empty clips and
+  never load the audio or the model.
 * `<variant>.npy` / `<variant>.json`: one vector per clip (float16, row = clip index) from
   the same frames as the normal embedding and a different text part (see `variant_text`),
   plus the text each clip was given.
@@ -27,7 +33,9 @@ Variants:
   Description line; `composed_nosum` is `composed` without the Speech summary line (it needs only
   `caption_visual.json` and `audio.json`); since it was adopted, it is the text of the default
   pipeline (`embed.clip_text`), and the same text with the library's own captions is what `embed` writes; `composed_tr` replaces the summary by `Speech summary
-  (English): ...` from `speech_tr.json` (non-English speech only).
+  (English): ...` from `speech_tr.json` (non-English speech only); `composed_wtr` and
+  `composed_wtr_turbo` are `composed_nosum` plus a line `Speech (English translation): ...` right
+  after the `Speech (<Language>)` line, from the two Whisper translations above.
 
 `matrix_loader(name)` gives the eval harness a clip-vector matrix in the searcher's row order.
 Each command loads one model, runs over the library and unloads it.
@@ -45,7 +53,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, caption, embed
+from . import audio, caption, embed, transcribe
 from .config import Config, ConfigError
 from .fsutil import read_json, write_json
 from .ingest import StopSignal, _free_gpu
@@ -53,9 +61,12 @@ from .ingest import StopSignal, _free_gpu
 log = logging.getLogger(__name__)
 
 EXP_DIR = "exp"
-VARIANTS = ("audio", "rich", "composed", "composed_novis", "composed_nosum", "composed_tr")
+VARIANTS = ("audio", "rich", "composed", "composed_novis", "composed_nosum", "composed_tr",
+            "composed_wtr", "composed_wtr_turbo")
 CAPTION2_VERSION = "2"          # 2: tightened prompt (caption.RICH_INSTRUCTION) and post-check
 CAPTION2_MAX_NEW_TOKENS = caption.RICH_MAX_NEW_TOKENS
+WTR_MODELS = {"large-v3": "large-v3", "large-v3-turbo": "turbo"}      # Whisper model -> file tag
+WTR_FILES = {"composed_wtr": "speech_wtr_large-v3.json", "composed_wtr_turbo": "speech_wtr_turbo.json"}
 TEXT_FORMAT = "exp-text:v1"     # bump when `variant_text` changes
 
 
@@ -75,7 +86,7 @@ def caption2_prompt(transcript, language, ocr_text, notes) -> str:
 
 def variant_text(variant: str, transcript: str | None, ocr_text: str | None, language: str | None,
                  notes: str | None, caption2: str | None, visual: str | None = None,
-                 summary: str | None = None) -> str:
+                 summary: str | None = None, wtr: str | None = None) -> str:
     """The text part of a clip's embedding input for an experimental variant."""
     speech = None
     if transcript and transcript.strip():
@@ -92,6 +103,10 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
         desc = f"Description: {visual.strip()}" if visual and visual.strip() else None
         gist = f"Speech summary (English): {summary.strip()}" if summary and summary.strip() else None
         parts = [desc, gist, audio_line, speech, on_screen]
+    elif variant in WTR_FILES:
+        desc = f"Description: {visual.strip()}" if visual and visual.strip() else None
+        english = f"Speech (English translation): {wtr.strip()}" if wtr and wtr.strip() else None
+        parts = [desc, audio_line, speech, english if speech else None, on_screen]
     elif variant == "composed_nosum":      # what the default pipeline embeds
         return embed.clip_text(visual, notes, transcript, language, ocr_text)
     elif variant in ("composed", "composed_novis"):
@@ -137,6 +152,11 @@ def load_summary(sidecars: Path, sha: str) -> dict[int, str]:
 def load_summary_tr(sidecars: Path, sha: str) -> dict[int, str]:
     """English renderings of non-English speech per clip index (others are empty or absent)."""
     return _load_clips(sidecars, sha, "speech_tr.json")
+
+
+def load_wtr(sidecars: Path, sha: str, variant: str) -> dict[int, str]:
+    """Whisper English translations per clip index for a `composed_wtr*` variant."""
+    return _load_clips(sidecars, sha, WTR_FILES[variant])
 
 
 @dataclass
@@ -268,6 +288,7 @@ def run_caption2(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None =
 VISUAL_VERSION = "1"
 SUMMARY_VERSION = "1"
 TR_VERSION = "1"
+WTR_VERSION = "1"
 
 
 def _same_clips(data: dict, clips) -> bool:
@@ -400,6 +421,65 @@ def run_speech_tr(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None 
                 lambda: (model_factory or caption.load_model)(), process)
 
 
+class _LazyWhisper:
+    """Loads the Whisper model on first use, so a run that has nothing to translate never loads it."""
+
+    def __init__(self, factory: Callable[[str], object], name: str):
+        self._factory, self._name, self._model = factory, name, None
+
+    def get(self):
+        if self._model is None:
+            self._model = self._factory(self._name)
+        return self._model
+
+
+def run_speech_wtr(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None = None,
+                   limit: int | None = None, force: bool = False, model_factory=None,
+                   whisper_model: str = "large-v3") -> ExpResult:
+    """Write `exp/speech_wtr_<model>.json`: Whisper's `translate` task for non-English speech.
+
+    `model_factory(name)` loads the Whisper model (`transcribe.load_model` by default). Videos whose
+    spoken language is English, unknown or missing, or that have no transcript, get empty clips
+    without decoding audio or loading the model. Translated segments go to the clip that contains
+    their midpoint; stock-phrase segments are dropped."""
+    if whisper_model not in WTR_MODELS:
+        raise ExperimentError(f"unknown Whisper model {whisper_model!r} "
+                              f"(available: {', '.join(WTR_MODELS)})")
+    sidecars = cfg.folders.sidecars
+    fname = f"speech_wtr_{WTR_MODELS[whisper_model]}.json"
+
+    def is_fresh(v, clips):
+        path = exp_dir(sidecars, v["sha256"]) / fname
+        if not path.exists():
+            return False
+        data = read_json(path)
+        return data.get("version") == WTR_VERSION and _same_clips(data, clips)
+
+    def process(lazy, v, clips):
+        lang = v["speech_lang"]
+        language = audio.language_name(lang)
+        has_speech = any((c["transcript"] or "").strip() for c in clips)
+        segments, out = [], {str(c["idx"]): "" for c in clips}
+        if has_speech and language not in (None, "English"):
+            segs, _info = lazy.get().transcribe(
+                transcribe.extract_audio(Path(v["path"])), task="translate", language=lang,
+                beam_size=5, vad_filter=False, condition_on_previous_text=False)
+            segments = [{"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()}
+                        for s in segs]
+            kept = {"segments": [s for s in segments if not transcribe.is_stock_phrase(s["text"])]}
+            for c in clips:
+                out[str(c["idx"])] = transcribe.clip_text(kept, c["start_s"], c["end_s"])
+        write_json(exp_dir(sidecars, v["sha256"]) / fname, {
+            "version": WTR_VERSION, "model": whisper_model, "language": lang,
+            "segments": segments, "clips": out,
+        })
+        return sum(1 for t in out.values() if t)   # clips with a translation
+
+    factory = model_factory or transcribe.load_model
+    return _run(con, stop or StopSignal(), limit, force, is_fresh,
+                lambda: _LazyWhisper(factory, whisper_model), process)
+
+
 # --------------------------------------------------------------------------- embeddings
 
 def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSignal | None = None,
@@ -422,7 +502,8 @@ def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSign
         notes = load_notes(sidecars, v["sha256"])
         captions = load_caption2(sidecars, v["sha256"]) if variant == "rich" else {}
         visual = load_visual(sidecars, v["sha256"]) \
-            if variant in ("composed", "composed_nosum", "composed_tr") else {}
+            if variant in ("composed", "composed_nosum", "composed_tr", *WTR_FILES) else {}
+        wtr = load_wtr(sidecars, v["sha256"], variant) if variant in WTR_FILES else {}
         summaries = load_summary(sidecars, v["sha256"]) \
             if variant in ("composed", "composed_novis") else \
             load_summary_tr(sidecars, v["sha256"]) if variant == "composed_tr" else {}
@@ -430,7 +511,7 @@ def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSign
             raise ExperimentError("no audio.json (run `videosearch audio` first)")
         if variant == "rich" and not captions:
             raise ExperimentError("no caption2 (run `videosearch experiment caption2` first)")
-        if variant in ("composed", "composed_nosum", "composed_tr") and not visual:
+        if variant in ("composed", "composed_nosum", "composed_tr", *WTR_FILES) and not visual:
             raise ExperimentError("no caption_visual (run `videosearch experiment caption-visual`)")
         if variant in ("composed", "composed_novis") and not (
                 exp_dir(sidecars, v["sha256"]) / "speech_summary.json").exists():
@@ -438,12 +519,16 @@ def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSign
         if variant == "composed_tr" and not (
                 exp_dir(sidecars, v["sha256"]) / "speech_tr.json").exists():
             raise ExperimentError("no speech_tr (run `videosearch experiment speech-tr`)")
+        if variant in WTR_FILES and not (exp_dir(sidecars, v["sha256"]) / WTR_FILES[variant]).exists():
+            model = "large-v3-turbo" if variant == "composed_wtr_turbo" else "large-v3"
+            raise ExperimentError(f"no {WTR_FILES[variant]} (run `videosearch experiment "
+                                  f"speech-wtr --model {model}`)")
         language = audio.language_name(v["speech_lang"])
         vectors, info = [], {}
         for c in clips:
             text = variant_text(variant, c["transcript"], c["ocr_text"], language,
                                 notes.get(c["idx"]), captions.get(c["idx"]),
-                                visual.get(c["idx"]), summaries.get(c["idx"]))
+                                visual.get(c["idx"]), summaries.get(c["idx"]), wtr.get(c["idx"]))
             vec, n, shortened = embed.embed_clip(
                 embedder, Path(v["path"]), c["start_s"], c["end_s"], v["fps"], text)
             vectors.append(vec)

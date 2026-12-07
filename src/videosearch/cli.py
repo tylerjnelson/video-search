@@ -270,7 +270,10 @@ def cmd_experiment(args: argparse.Namespace) -> int:
             runs = {"caption2": ex.run_caption2, "caption-visual": ex.run_caption_visual,
                     "speech-summary": ex.run_speech_summary,
                     "speech-tr": ex.run_speech_tr}
-            if args.what in runs:
+            if args.what == "speech-wtr":
+                r = ex.run_speech_wtr(cfg, con, stop, args.limit or None, args.force,
+                                      whisper_model=args.model)
+            elif args.what in runs:
                 r = runs[args.what](cfg, con, stop, args.limit or None, args.force)
             else:
                 r = ex.run_embed(cfg, con, args.name, stop, args.limit or None, args.force)
@@ -498,10 +501,16 @@ def build_parser() -> argparse.ArgumentParser:
                        ("caption-visual", "visual-only caption per clip (frames, no transcript)"),
                        ("speech-summary", "text-only summary of each clip's transcript"),
                        ("speech-tr", "English rendering of non-English speech only"),
+                       ("speech-wtr", "Whisper's own English translation of non-English speech"),
                        ("embed", "re-embed every clip with a different text part")):
         e = exp_sub.add_parser(what, help=text)
         if what == "embed":
-            e.add_argument("--name", required=True, help="variant: audio, rich, composed, composed_novis, composed_nosum or composed_tr")
+            e.add_argument("--name", required=True, help="variant: audio, rich, composed, composed_novis, composed_nosum, composed_tr, "
+                                                   "composed_wtr or composed_wtr_turbo")
+        if what == "speech-wtr":
+            e.add_argument("--model", choices=("large-v3", "large-v3-turbo"), default="large-v3",
+                           help="Whisper model (default large-v3; large-v3-turbo was not trained "
+                                "to translate)")
         e.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
         e.add_argument("--force", action="store_true", help="redo files that already have output")
         e.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
@@ -521,7 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     evl.add_argument("file", help="query file (see eval/queries.example.txt)")
     evl.add_argument("--variants", nargs="+", metavar="NAME",
                      help="variants to compare (default: default, vector, hybrid, keyword, hybrid_equal; the "
-                          "experiments audio, rich, composed, composed_novis, composed_nosum, composed_tr and their _hybrid forms need `experiment embed`); "
+                          "experiments audio, rich, composed, composed_novis, composed_nosum, composed_tr, composed_wtr, composed_wtr_turbo and their _hybrid forms need `experiment embed`); "
                           "the per-query table is for the first one")
     evl.add_argument("--json", metavar="PATH", help="write all results as JSON")
     evl.add_argument("--cpu", action="store_true", help="embed the queries on the CPU")

@@ -51,13 +51,13 @@ STOCK_PHRASES = {
 _NON_WORD = re.compile(r"[^\w]+", re.UNICODE)
 
 
-def load_model():
+def load_model(name: str = MODEL):
     # torch must be imported first so the CUDA 12 libraries it ships are loaded
     # before CTranslate2 looks for them.
     import torch  # noqa: F401
     from faster_whisper import WhisperModel
 
-    return WhisperModel(MODEL, device="cuda", compute_type="float16")
+    return WhisperModel(name, device="cuda", compute_type="float16")
 
 
 def extract_audio(path: Path) -> np.ndarray:
@@ -82,6 +82,12 @@ def normalise(text: str) -> str:
 
 
 _STOCK = {normalise(p) for p in STOCK_PHRASES}
+
+
+def is_stock_phrase(text: str) -> bool:
+    """True for empty text and for a known stock phrase (see `STOCK_PHRASES`)."""
+    n = normalise(text)
+    return not n or n in _STOCK
 
 
 def hallucination_reason(segments: list[dict], language_prob: float) -> str | None:
