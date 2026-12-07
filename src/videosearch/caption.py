@@ -56,6 +56,49 @@ RICH_INSTRUCTION = (
 )
 
 
+# --------------------------------------------------------------------------- composed pieces
+
+# The `composed` experiment builds the embedding text from separate, simpler calls: a visual
+# caption from the frames alone, and a speech summary from the transcript alone (text-only).
+VISUAL_MAX_NEW_TOKENS = 140
+VISUAL_PROMPT = (
+    "Describe what is visually shown in this video for a search index, in 2-3 sentences. "
+    "Mention the people or characters, what they do, the setting and the type of footage "
+    "(e.g. video game, screen recording, selfie video). When a meaningful caption or message "
+    "is visible on screen, quote it briefly; skip usernames, handles and watermarks."
+)
+SPEECH_MAX_NEW_TOKENS = 80
+SPEECH_TRANSCRIPT_MAX_CHARS = 1500
+SPEECH_PROMPT = (
+    "Transcript ({language}):\n{transcript}\n\n"
+    "Summarise in 1-2 English sentences what is said and what it is about. "
+    "Plain description, no preamble."
+)
+LYRICS_PROMPT = (
+    "Song lyrics ({language}):\n{transcript}\n\n"
+    "Say in one short English sentence what the song is about. Plain description, no preamble."
+)
+
+
+def speech_prompt(transcript: str, language: str | None, singing: bool = False) -> str:
+    """Text-only prompt for the speech summary (the transcript cut at a word boundary)."""
+    template = LYRICS_PROMPT if singing else SPEECH_PROMPT
+    return template.format(language=language or "unknown language",
+                           transcript=shorten(transcript, SPEECH_TRANSCRIPT_MAX_CHARS))
+
+
+def is_singing(notes: str | None) -> bool:
+    return "singing" in (notes or "").lower()
+
+
+def clean_visual(text: str) -> str:
+    """Visual caption without sentences that mention inputs the call never had (a tiny
+    check: nothing else is removed). The original text when nothing would be left."""
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", text.strip()) if x]
+    kept = [x for x in sentences if not _META.search(x)]
+    return " ".join(kept) if kept else text.strip()
+
+
 def shorten(text: str | None, limit: int) -> str:
     """Whitespace-normalised `text`, cut at a word boundary (or hard, for text without spaces)
     to at most `limit` characters plus an ellipsis."""
@@ -249,6 +292,16 @@ class Captioner:
             out = self.model.generate(**inputs, max_new_tokens=max_new_tokens or MAX_NEW_TOKENS, do_sample=False)
         new_tokens = out[0, inputs["input_ids"].shape[1]:]
         return self.processor.decode(new_tokens, skip_special_tokens=True).strip()
+
+    def generate_text(self, prompt: str, max_new_tokens: int) -> str:
+        """Greedy text-only reply (no frames) to `prompt`."""
+        msgs = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
+        text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        inputs = self.processor(text=[text], return_tensors="pt").to(self.device)
+        with self.torch.inference_mode():
+            out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        return self.processor.decode(out[0, inputs["input_ids"].shape[1]:],
+                                     skip_special_tokens=True).strip()
 
 
 def load_model() -> Captioner:

@@ -182,6 +182,11 @@ VARIANTS: dict[str, Variant] = {v.name: v for v in (
             description="vector only; text part is caption2, audio notes, speech, on-screen text"),
     Variant("audio_hybrid", matrix=matrix_loader("audio"), description="audio vectors + keyword"),
     Variant("rich_hybrid", matrix=matrix_loader("rich"), description="rich vectors + keyword"),
+    Variant("composed", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed"),
+            description="vector only; visual caption, speech summary, audio notes, speech, on-screen text"),
+    Variant("composed_novis", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_novis"),
+            description="vector only; like composed without the visual caption"),
+    Variant("composed_hybrid", matrix=matrix_loader("composed"), description="composed vectors + keyword"),
 )}
 
 DEFAULT_VARIANTS = ("hybrid", "vector", "keyword", "hybrid_equal")   # the experiments are asked for

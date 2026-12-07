@@ -84,12 +84,18 @@ class FakeCaptioner:
         self.text = text
         self.calls = []  # (number of frames, fps) per clip
         self.prompts = []  # (prompt, max_new_tokens) of calls that set their own
+        self.text_calls = []  # (prompt, max_new_tokens) of text-only calls
+        self.text_reply = "Someone greets another person."
 
     def caption(self, images, fps, prompt=None, max_new_tokens=None):
         self.calls.append((len(images), fps))
         if prompt is not None or max_new_tokens is not None:
             self.prompts.append((prompt, max_new_tokens))
         return self.text
+
+    def generate_text(self, prompt, max_new_tokens):
+        self.text_calls.append((prompt, max_new_tokens))
+        return self.text_reply
 
 
 @pytest.fixture(autouse=True)

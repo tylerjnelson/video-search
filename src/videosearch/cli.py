@@ -248,8 +248,10 @@ def cmd_experiment(args: argparse.Namespace) -> int:
     con = db.connect(cfg.folders.db_path)
     try:
         with ctrl_c_stops(stop):
-            if args.what == "caption2":
-                r = ex.run_caption2(cfg, con, stop, args.limit or None, args.force)
+            runs = {"caption2": ex.run_caption2, "caption-visual": ex.run_caption_visual,
+                    "speech-summary": ex.run_speech_summary}
+            if args.what in runs:
+                r = runs[args.what](cfg, con, stop, args.limit or None, args.force)
             else:
                 r = ex.run_embed(cfg, con, args.name, stop, args.limit or None, args.force)
     finally:
@@ -468,10 +470,12 @@ def build_parser() -> argparse.ArgumentParser:
     exp_sub = exp.add_subparsers(dest="what", required=True)
     for what, text in (("caption2", "second caption per clip that also sees transcript, "
                                     "on-screen text and audio notes"),
+                       ("caption-visual", "visual-only caption per clip (frames, no transcript)"),
+                       ("speech-summary", "text-only summary of each clip's transcript"),
                        ("embed", "re-embed every clip with a different text part")):
         e = exp_sub.add_parser(what, help=text)
         if what == "embed":
-            e.add_argument("--name", required=True, help="variant: audio or rich")
+            e.add_argument("--name", required=True, help="variant: audio, rich, composed or composed_novis")
         e.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
         e.add_argument("--force", action="store_true", help="redo files that already have output")
         e.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
@@ -491,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
     evl.add_argument("file", help="query file (see eval/queries.example.txt)")
     evl.add_argument("--variants", nargs="+", metavar="NAME",
                      help="variants to compare (default: hybrid, vector, keyword, hybrid_equal; the "
-                          "experiments audio, rich, audio_hybrid, rich_hybrid need `experiment embed`); "
+                          "experiments audio, rich, composed, composed_novis and their _hybrid forms need `experiment embed`); "
                           "the per-query table is for the first one")
     evl.add_argument("--json", metavar="PATH", help="write all results as JSON")
     evl.add_argument("--cpu", action="store_true", help="embed the queries on the CPU")

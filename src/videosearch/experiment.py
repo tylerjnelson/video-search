@@ -8,6 +8,10 @@ Nothing here touches the default pipeline. Everything is written next to the sid
   on-screen text and the audio notes (`audio.json`) as short facts (`caption.rich_prompt`);
   the output goes through `caption.clean_caption`. `captions.json` and `clips.caption`
   are never written.
+* `caption_visual.json`: a visual-only caption (frames, no transcript or audio notes in the prompt).
+* `speech_summary.json`: a text-only call to the same model, given the clip's transcript and its
+  language name; skipped for clips without transcript. Sung vocals (audio notes) get a gist of
+  the lyrics, marked as such.
 * `<variant>.npy` / `<variant>.json`: one vector per clip (float16, row = clip index) from
   the same frames as the normal embedding and a different text part (see `variant_text`),
   plus the text each clip was given.
@@ -17,6 +21,9 @@ Variants:
 * `audio`: `Speech (<Language>): ...`, `On-screen text: ...`, `Audio: <notes>`.
 * `rich`:  `Description: <caption2>`, `Audio: <notes>`, `Speech (<Language>): ...`,
   `On-screen text: ...`.
+* `composed`: `Description: <visual caption>`, `Speech summary: <summary>`, `Audio: <notes>`,
+  `Speech (<Language>): ...`, `On-screen text: ...`; `composed_novis` is the same without the
+  Description line.
 
 `matrix_loader(name)` gives the eval harness a clip-vector matrix in the searcher's row order.
 Each command loads one model, runs over the library and unloads it.
@@ -42,7 +49,7 @@ from .ingest import StopSignal, _free_gpu
 log = logging.getLogger(__name__)
 
 EXP_DIR = "exp"
-VARIANTS = ("audio", "rich")
+VARIANTS = ("audio", "rich", "composed", "composed_novis")
 CAPTION2_VERSION = "2"          # 2: tightened prompt (caption.RICH_INSTRUCTION) and post-check
 CAPTION2_MAX_NEW_TOKENS = caption.RICH_MAX_NEW_TOKENS
 TEXT_FORMAT = "exp-text:v1"     # bump when `variant_text` changes
@@ -63,7 +70,8 @@ def caption2_prompt(transcript, language, ocr_text, notes) -> str:
 
 
 def variant_text(variant: str, transcript: str | None, ocr_text: str | None, language: str | None,
-                 notes: str | None, caption2: str | None) -> str:
+                 notes: str | None, caption2: str | None, visual: str | None = None,
+                 summary: str | None = None) -> str:
     """The text part of a clip's embedding input for an experimental variant."""
     speech = None
     if transcript and transcript.strip():
@@ -76,6 +84,11 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
     elif variant == "rich":
         desc = f"Description: {caption2.strip()}" if caption2 and caption2.strip() else None
         parts = [desc, audio_line, speech, on_screen]
+    elif variant in ("composed", "composed_novis"):
+        desc = f"Description: {visual.strip()}" if visual and visual.strip() \
+            and variant == "composed" else None
+        gist = f"Speech summary: {summary.strip()}" if summary and summary.strip() else None
+        parts = [desc, gist, audio_line, speech, on_screen]
     else:
         raise ValueError(f"unknown variant {variant!r} (available: {', '.join(VARIANTS)})")
     return "\n".join(p for p in parts if p)
@@ -96,6 +109,22 @@ def load_caption2(sidecars: Path, sha: str) -> dict[int, str]:
     if not path.exists():
         return {}
     return {int(i): t for i, t in read_json(path).get("clips", {}).items()}
+
+
+def _load_clips(sidecars: Path, sha: str, name: str) -> dict[int, str]:
+    path = exp_dir(sidecars, sha) / name
+    if not path.exists():
+        return {}
+    return {int(i): t for i, t in read_json(path).get("clips", {}).items()}
+
+
+def load_visual(sidecars: Path, sha: str) -> dict[int, str]:
+    return _load_clips(sidecars, sha, "caption_visual.json")
+
+
+def load_summary(sidecars: Path, sha: str) -> dict[int, str]:
+    """Speech summaries per clip index (clips without one are absent)."""
+    return _load_clips(sidecars, sha, "speech_summary.json")
 
 
 @dataclass
@@ -222,6 +251,93 @@ def run_caption2(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None =
                 lambda: (model_factory or caption.load_model)(), process)
 
 
+# --------------------------------------------------------------------------- composed pieces
+
+VISUAL_VERSION = "1"
+SUMMARY_VERSION = "1"
+
+
+def _same_clips(data: dict, clips) -> bool:
+    return set(data.get("clips", {})) == {str(c["idx"]) for c in clips}
+
+
+def run_caption_visual(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None = None,
+                       limit: int | None = None, force: bool = False,
+                       model_factory=None) -> ExpResult:
+    """Write `exp/caption_visual.json`: a caption from the frames alone."""
+    sidecars = cfg.folders.sidecars
+
+    def is_fresh(v, clips):
+        path = exp_dir(sidecars, v["sha256"]) / "caption_visual.json"
+        if not path.exists():
+            return False
+        data = read_json(path)
+        return data.get("version") == VISUAL_VERSION and _same_clips(data, clips)
+
+    def process(captioner, v, clips):
+        out, raw = {}, {}
+        for c in clips:
+            text = caption.caption_clip(
+                captioner, Path(v["path"]), c["start_s"], c["end_s"], prompt=caption.VISUAL_PROMPT,
+                max_new_tokens=caption.VISUAL_MAX_NEW_TOKENS)
+            out[str(c["idx"])] = caption.clean_visual(text)
+            if out[str(c["idx"])] != text.strip():
+                raw[str(c["idx"])] = text
+        write_json(exp_dir(sidecars, v["sha256"]) / "caption_visual.json", {
+            "version": VISUAL_VERSION, "model": caption.MODEL, "frames": caption.FRAMES,
+            "frame_max_side": caption.FRAME_MAX_SIDE, "max_new_tokens": caption.VISUAL_MAX_NEW_TOKENS,
+            "prompt": caption.VISUAL_PROMPT, "clips": out, "uncleaned": raw,
+        })
+        return len(clips)
+
+    return _run(con, stop or StopSignal(), limit, force, is_fresh,
+                lambda: (model_factory or caption.load_model)(), process)
+
+
+def run_speech_summary(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None = None,
+                       limit: int | None = None, force: bool = False,
+                       model_factory=None) -> ExpResult:
+    """Write `exp/speech_summary.json`: a text-only summary of each clip's transcript.
+
+    Clips without a transcript get no entry. Sung vocals (audio notes say "singing") are
+    summarised with the lyrics prompt and the result is prefixed "Song lyrics in <Language>: "."""
+    sidecars = cfg.folders.sidecars
+
+    def is_fresh(v, clips):
+        path = exp_dir(sidecars, v["sha256"]) / "speech_summary.json"
+        if not path.exists():
+            return False
+        data = read_json(path)
+        return data.get("version") == SUMMARY_VERSION and _same_clips(data, clips)
+
+    def process(model, v, clips):
+        notes = load_notes(sidecars, v["sha256"])
+        language = audio.language_name(v["speech_lang"])
+        out, prompts = {}, {}
+        for c in clips:
+            speech = (c["transcript"] or "").strip()
+            if not speech:
+                continue
+            singing = caption.is_singing(notes.get(c["idx"]))
+            prompt = caption.speech_prompt(speech, language, singing)
+            text = " ".join(model.generate_text(prompt, caption.SPEECH_MAX_NEW_TOKENS).split())
+            if singing and text:
+                text = f"Song lyrics in {language or 'an unknown language'}: {text}"
+            out[str(c["idx"])] = text
+            prompts[str(c["idx"])] = prompt
+        write_json(exp_dir(sidecars, v["sha256"]) / "speech_summary.json", {
+            "version": SUMMARY_VERSION, "model": caption.MODEL,
+            "max_new_tokens": caption.SPEECH_MAX_NEW_TOKENS,
+            "transcript_max_chars": caption.SPEECH_TRANSCRIPT_MAX_CHARS,
+            "clips": {str(c["idx"]): out.get(str(c["idx"]), "") for c in clips},
+            "prompts": prompts,
+        })
+        return len(out)   # clips summarised (the others have no transcript)
+
+    return _run(con, stop or StopSignal(), limit, force, is_fresh,
+                lambda: (model_factory or caption.load_model)(), process)
+
+
 # --------------------------------------------------------------------------- embeddings
 
 def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSignal | None = None,
@@ -243,15 +359,23 @@ def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSign
     def process(embedder, v, clips):
         notes = load_notes(sidecars, v["sha256"])
         captions = load_caption2(sidecars, v["sha256"]) if variant == "rich" else {}
+        visual = load_visual(sidecars, v["sha256"]) if variant == "composed" else {}
+        summaries = load_summary(sidecars, v["sha256"]) if variant.startswith("composed") else {}
         if not notes:
             raise ExperimentError("no audio.json (run `videosearch audio` first)")
         if variant == "rich" and not captions:
             raise ExperimentError("no caption2 (run `videosearch experiment caption2` first)")
+        if variant == "composed" and not visual:
+            raise ExperimentError("no caption_visual (run `videosearch experiment caption-visual`)")
+        if variant.startswith("composed") and not (
+                exp_dir(sidecars, v["sha256"]) / "speech_summary.json").exists():
+            raise ExperimentError("no speech_summary (run `videosearch experiment speech-summary`)")
         language = audio.language_name(v["speech_lang"])
         vectors, info = [], {}
         for c in clips:
             text = variant_text(variant, c["transcript"], c["ocr_text"], language,
-                                notes.get(c["idx"]), captions.get(c["idx"]))
+                                notes.get(c["idx"]), captions.get(c["idx"]),
+                                visual.get(c["idx"]), summaries.get(c["idx"]))
             vec, n, shortened = embed.embed_clip(
                 embedder, Path(v["path"]), c["start_s"], c["end_s"], v["fps"], text)
             vectors.append(vec)

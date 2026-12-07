@@ -115,7 +115,7 @@ def test_embed_variants_write_aligned_sidecars(library, fake_embedder, fake_capt
     cfg, con = library
     ex.run_caption2(cfg, con)
     fake_embedder.calls.clear()
-    for name in ex.VARIANTS:
+    for name in ("audio", "rich"):
         r = ex.run_embed(cfg, con, name)
         assert (r.done, r.failed) == (2, 0)
     sha = shas(con)[0]
@@ -246,3 +246,102 @@ def test_eval_cli_experimental_variant_without_vectors_fails_clearly(config_file
     f.write_text("zebra crossing | alpha\n", encoding="utf-8")
     assert main(["-c", str(config_file), "eval", str(f), "--variants", "rich"]) == 2
     assert "experiment embed --name rich" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ composed
+
+def test_speech_prompt_and_visual_prompt():
+    p = caption.speech_prompt("konnichiwa " * 400, "Japanese")
+    assert p.startswith("Transcript (Japanese):\n") and "1-2 English sentences" in p
+    assert len(p) < caption.SPEECH_TRANSCRIPT_MAX_CHARS + 300 and p.count("konnichiwa") < 400
+    assert caption.speech_prompt("la la", None).startswith("Transcript (unknown language)")
+    assert "song is about" in caption.speech_prompt("la la", "English", singing=True)
+    assert "Transcript" not in caption.VISUAL_PROMPT and "sound" not in caption.VISUAL_PROMPT.lower()
+    assert caption.is_singing("singing in English; loud") and not caption.is_singing("fast speech")
+
+
+def test_clean_visual_only_drops_meta_leaks():
+    t = "A man holds a cane. The transcript says hello. He looks surprised."
+    assert caption.clean_visual(t) == "A man holds a cane. He looks surprised."
+    assert caption.clean_visual("The audio notes say it is loud.") == "The audio notes say it is loud."
+
+
+def test_variant_text_composed():
+    args = ("hello", "SALE", "English", "loud", None, "Two men talk.", "They greet each other.")
+    t = ex.variant_text("composed", *args)
+    assert t.splitlines() == ["Description: Two men talk.", "Speech summary: They greet each other.",
+                              "Audio: loud", "Speech (English): hello", "On-screen text: SALE"]
+    n = ex.variant_text("composed_novis", *args)
+    assert n.splitlines() == t.splitlines()[1:]
+    assert ex.variant_text("composed", None, None, None, None, None, "A cat.", None) == "Description: A cat."
+    assert ex.variant_text("composed", None, None, None, None, None, " ", "") == ""
+
+
+@needs_ffmpeg
+def test_caption_visual_uses_the_visual_prompt(library, fake_captioner):
+    cfg, con = library
+    fake_captioner.text = "A man waves. The transcript is short."
+    r = ex.run_caption_visual(cfg, con)
+    assert (r.done, r.failed, r.clips) == (2, 0, 2)
+    prompt, tokens = fake_captioner.prompts[0]
+    assert prompt == caption.VISUAL_PROMPT and tokens == caption.VISUAL_MAX_NEW_TOKENS
+    sha = shas(con)[0]
+    out = json.loads((cfg.folders.sidecars / sha / "exp" / "caption_visual.json").read_text())
+    assert out["clips"] == {"0": "A man waves."} and "uncleaned" in out
+    assert ex.load_visual(cfg.folders.sidecars, sha) == {0: "A man waves."}
+    assert ex.run_caption_visual(cfg, con).done == 0
+
+
+@needs_ffmpeg
+def test_speech_summary_is_text_only_and_skips(library, fake_captioner):
+    cfg, con = library
+    sidecars = cfg.folders.sidecars
+    s0, s1 = shas(con)
+    con.execute("UPDATE clips SET transcript='' WHERE video_id=(SELECT id FROM videos WHERE sha256=?)", (s1,))
+    con.commit()
+    fake_captioner.calls.clear()
+    r = ex.run_speech_summary(cfg, con)
+    assert (r.done, r.failed, r.clips) == (2, 0, 1)
+    assert fake_captioner.calls == [] and len(fake_captioner.text_calls) == 1   # no frames, one call
+    prompt, tokens = fake_captioner.text_calls[0]
+    assert "Transcript (English): Hello there." in prompt or "Hello there." in prompt
+    assert tokens == caption.SPEECH_MAX_NEW_TOKENS == 80
+    assert ex.load_summary(sidecars, s0) == {0: "Someone greets another person."}
+    assert ex.load_summary(sidecars, s1) == {0: ""}
+
+
+@needs_ffmpeg
+def test_speech_summary_for_singing_is_marked_as_lyrics(library, fake_captioner):
+    cfg, con = library
+    sha = shas(con)[0]
+    path = cfg.folders.sidecars / sha / "audio.json"
+    data = json.loads(path.read_text())
+    data["clips"]["0"]["notes"] = "singing in English"
+    path.write_text(json.dumps(data))
+    ex.run_speech_summary(cfg, con)
+    assert ex.load_summary(cfg.folders.sidecars, sha)[0].startswith("Song lyrics in English: ")
+    assert "song is about" in fake_captioner.text_calls[0][0]
+
+
+@needs_ffmpeg
+def test_embed_composed_variants(library, fake_embedder, fake_captioner, config_file, capsys):
+    cfg, con = library
+    r = ex.run_embed(cfg, con, "composed_novis")           # no summaries yet
+    assert (r.done, r.failed) == (0, 2)
+    assert main(["-c", str(config_file), "experiment", "speech-summary"]) == 0
+    assert ex.run_embed(cfg, con, "composed").failed == 2  # still no visual captions
+    assert main(["-c", str(config_file), "experiment", "caption-visual"]) == 0
+    fake_embedder.calls.clear()
+    assert ex.run_embed(cfg, con, "composed").done == 2
+    assert ex.run_embed(cfg, con, "composed_novis").done == 2
+    texts = [c[2] for c in fake_embedder.calls]
+    assert any(t.startswith("Description: A red square") and "\nSpeech summary: Someone greets" in t
+               for t in texts)
+    assert any(t.startswith("Speech summary: Someone greets") and "Description" not in t for t in texts)
+    assert main(["-c", str(config_file), "experiment", "embed", "--name", "composed"]) == 0
+
+
+def test_composed_eval_variants_registered():
+    assert {"composed", "composed_novis", "composed_hybrid"} <= set(ev.VARIANTS)
+    assert ev.VARIANTS["composed_hybrid"].retrievers == {"vector", "keyword"}
+    assert not {"composed", "composed_novis"} & set(ev.DEFAULT_VARIANTS)
