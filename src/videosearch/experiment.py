@@ -12,6 +12,7 @@ Nothing here touches the default pipeline. Everything is written next to the sid
 * `speech_summary.json`: a text-only call to the same model, given the clip's transcript and its
   language name; skipped for clips without transcript. Sung vocals (audio notes) get a gist of
   the lyrics, marked as such.
+* `speech_tr.json`: an English rendering (at most 2 sentences) of non-English speech only.
 * `<variant>.npy` / `<variant>.json`: one vector per clip (float16, row = clip index) from
   the same frames as the normal embedding and a different text part (see `variant_text`),
   plus the text each clip was given.
@@ -24,7 +25,8 @@ Variants:
 * `composed`: `Description: <visual caption>`, `Speech summary: <summary>`, `Audio: <notes>`,
   `Speech (<Language>): ...`, `On-screen text: ...`; `composed_novis` is the same without the
   Description line; `composed_nosum` is `composed` without the Speech summary line (it needs only
-  `caption_visual.json` and `audio.json`).
+  `caption_visual.json` and `audio.json`); `composed_tr` replaces the summary by `Speech summary
+  (English): ...` from `speech_tr.json` (non-English speech only).
 
 `matrix_loader(name)` gives the eval harness a clip-vector matrix in the searcher's row order.
 Each command loads one model, runs over the library and unloads it.
@@ -50,7 +52,7 @@ from .ingest import StopSignal, _free_gpu
 log = logging.getLogger(__name__)
 
 EXP_DIR = "exp"
-VARIANTS = ("audio", "rich", "composed", "composed_novis", "composed_nosum")
+VARIANTS = ("audio", "rich", "composed", "composed_novis", "composed_nosum", "composed_tr")
 CAPTION2_VERSION = "2"          # 2: tightened prompt (caption.RICH_INSTRUCTION) and post-check
 CAPTION2_MAX_NEW_TOKENS = caption.RICH_MAX_NEW_TOKENS
 TEXT_FORMAT = "exp-text:v1"     # bump when `variant_text` changes
@@ -85,6 +87,10 @@ def variant_text(variant: str, transcript: str | None, ocr_text: str | None, lan
     elif variant == "rich":
         desc = f"Description: {caption2.strip()}" if caption2 and caption2.strip() else None
         parts = [desc, audio_line, speech, on_screen]
+    elif variant == "composed_tr":
+        desc = f"Description: {visual.strip()}" if visual and visual.strip() else None
+        gist = f"Speech summary (English): {summary.strip()}" if summary and summary.strip() else None
+        parts = [desc, gist, audio_line, speech, on_screen]
     elif variant in ("composed", "composed_novis", "composed_nosum"):
         desc = f"Description: {visual.strip()}" if visual and visual.strip() \
             and variant != "composed_novis" else None
@@ -127,6 +133,11 @@ def load_visual(sidecars: Path, sha: str) -> dict[int, str]:
 def load_summary(sidecars: Path, sha: str) -> dict[int, str]:
     """Speech summaries per clip index (clips without one are absent)."""
     return _load_clips(sidecars, sha, "speech_summary.json")
+
+
+def load_summary_tr(sidecars: Path, sha: str) -> dict[int, str]:
+    """English renderings of non-English speech per clip index (others are empty or absent)."""
+    return _load_clips(sidecars, sha, "speech_tr.json")
 
 
 @dataclass
@@ -257,6 +268,7 @@ def run_caption2(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None =
 
 VISUAL_VERSION = "1"
 SUMMARY_VERSION = "1"
+TR_VERSION = "1"
 
 
 def _same_clips(data: dict, clips) -> bool:
@@ -340,6 +352,55 @@ def run_speech_summary(cfg: Config, con: sqlite3.Connection, stop: StopSignal | 
                 lambda: (model_factory or caption.load_model)(), process)
 
 
+def run_speech_tr(cfg: Config, con: sqlite3.Connection, stop: StopSignal | None = None,
+                  limit: int | None = None, force: bool = False,
+                  model_factory=None) -> ExpResult:
+    """Write `exp/speech_tr.json`: a plain English rendering of non-English speech.
+
+    Clips whose spoken language is English, unknown or missing, and clips without a transcript,
+    get an empty entry. Sung vocals get the lyrics prompt and the prefix "Song lyrics in
+    <Language>: ". Greedy, with a repetition penalty; the text is cut to 2 sentences."""
+    sidecars = cfg.folders.sidecars
+
+    def is_fresh(v, clips):
+        path = exp_dir(sidecars, v["sha256"]) / "speech_tr.json"
+        if not path.exists():
+            return False
+        data = read_json(path)
+        return data.get("version") == TR_VERSION and _same_clips(data, clips)
+
+    def process(model, v, clips):
+        notes = load_notes(sidecars, v["sha256"])
+        language = audio.language_name(v["speech_lang"])
+        out, prompts, raw = {}, {}, {}
+        for c in clips:
+            speech = (c["transcript"] or "").strip()
+            if not speech or language in (None, "English"):
+                continue
+            singing = caption.is_singing(notes.get(c["idx"]))
+            prompt = caption.tr_prompt(speech, language, singing)
+            reply = model.generate_text(prompt, caption.TR_MAX_NEW_TOKENS,
+                                        repetition_penalty=caption.TR_REPETITION_PENALTY)
+            text = caption.clean_translation(reply)
+            if singing and text:
+                text = f"Song lyrics in {language}: {text}"
+            out[str(c["idx"])] = text
+            prompts[str(c["idx"])] = prompt
+            raw[str(c["idx"])] = reply
+        write_json(exp_dir(sidecars, v["sha256"]) / "speech_tr.json", {
+            "version": TR_VERSION, "model": caption.MODEL,
+            "max_new_tokens": caption.TR_MAX_NEW_TOKENS,
+            "repetition_penalty": caption.TR_REPETITION_PENALTY,
+            "transcript_max_chars": caption.SPEECH_TRANSCRIPT_MAX_CHARS,
+            "clips": {str(c["idx"]): out.get(str(c["idx"]), "") for c in clips},
+            "prompts": prompts, "raw": raw,
+        })
+        return len(out)   # clips rendered (English, empty and unknown-language clips are skipped)
+
+    return _run(con, stop or StopSignal(), limit, force, is_fresh,
+                lambda: (model_factory or caption.load_model)(), process)
+
+
 # --------------------------------------------------------------------------- embeddings
 
 def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSignal | None = None,
@@ -361,18 +422,23 @@ def run_embed(cfg: Config, con: sqlite3.Connection, variant: str, stop: StopSign
     def process(embedder, v, clips):
         notes = load_notes(sidecars, v["sha256"])
         captions = load_caption2(sidecars, v["sha256"]) if variant == "rich" else {}
-        visual = load_visual(sidecars, v["sha256"]) if variant in ("composed", "composed_nosum") else {}
+        visual = load_visual(sidecars, v["sha256"]) \
+            if variant in ("composed", "composed_nosum", "composed_tr") else {}
         summaries = load_summary(sidecars, v["sha256"]) \
-            if variant in ("composed", "composed_novis") else {}
+            if variant in ("composed", "composed_novis") else \
+            load_summary_tr(sidecars, v["sha256"]) if variant == "composed_tr" else {}
         if not notes:
             raise ExperimentError("no audio.json (run `videosearch audio` first)")
         if variant == "rich" and not captions:
             raise ExperimentError("no caption2 (run `videosearch experiment caption2` first)")
-        if variant in ("composed", "composed_nosum") and not visual:
+        if variant in ("composed", "composed_nosum", "composed_tr") and not visual:
             raise ExperimentError("no caption_visual (run `videosearch experiment caption-visual`)")
         if variant in ("composed", "composed_novis") and not (
                 exp_dir(sidecars, v["sha256"]) / "speech_summary.json").exists():
             raise ExperimentError("no speech_summary (run `videosearch experiment speech-summary`)")
+        if variant == "composed_tr" and not (
+                exp_dir(sidecars, v["sha256"]) / "speech_tr.json").exists():
+            raise ExperimentError("no speech_tr (run `videosearch experiment speech-tr`)")
         language = audio.language_name(v["speech_lang"])
         vectors, info = [], {}
         for c in clips:

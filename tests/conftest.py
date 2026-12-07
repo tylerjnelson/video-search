@@ -86,6 +86,7 @@ class FakeCaptioner:
         self.prompts = []  # (prompt, max_new_tokens) of calls that set their own
         self.text_calls = []  # (prompt, max_new_tokens) of text-only calls
         self.text_reply = "Someone greets another person."
+        self.text_penalties = []  # repetition_penalty of each text-only call
 
     def caption(self, images, fps, prompt=None, max_new_tokens=None):
         self.calls.append((len(images), fps))
@@ -93,8 +94,9 @@ class FakeCaptioner:
             self.prompts.append((prompt, max_new_tokens))
         return self.text
 
-    def generate_text(self, prompt, max_new_tokens):
+    def generate_text(self, prompt, max_new_tokens, repetition_penalty=None):
         self.text_calls.append((prompt, max_new_tokens))
+        self.text_penalties.append(repetition_penalty)
         return self.text_reply
 
 

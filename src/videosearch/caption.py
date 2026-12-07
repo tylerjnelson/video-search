@@ -79,12 +79,48 @@ LYRICS_PROMPT = (
     "Say in one short English sentence what the song is about. Plain description, no preamble."
 )
 
+# `composed_tr`: a plain English rendering of non-English speech only (English clips get none).
+TR_MAX_NEW_TOKENS = 60
+TR_REPETITION_PENALTY = 1.15
+TR_MAX_SENTENCES = 2
+_TR_RULES = ("Do not describe feelings, tone, mood or intentions unless the words themselves say "
+             "them. Do not add facts that are not in the words. No preamble.")
+TR_PROMPT = (
+    "Transcript ({language}):\n{transcript}\n\n"
+    "State in English, in at most 2 short sentences, what is said and what it is about, "
+    "plainly. " + _TR_RULES
+)
+TR_LYRICS_PROMPT = (
+    "Song lyrics ({language}):\n{transcript}\n\n"
+    "State in English, in one short sentence, what the lyrics say, plainly. " + _TR_RULES
+)
+
 
 def speech_prompt(transcript: str, language: str | None, singing: bool = False) -> str:
     """Text-only prompt for the speech summary (the transcript cut at a word boundary)."""
     template = LYRICS_PROMPT if singing else SPEECH_PROMPT
     return template.format(language=language or "unknown language",
                            transcript=shorten(transcript, SPEECH_TRANSCRIPT_MAX_CHARS))
+
+
+def tr_prompt(transcript: str, language: str | None, singing: bool = False) -> str:
+    """Text-only prompt for the English rendering of non-English speech."""
+    template = TR_LYRICS_PROMPT if singing else TR_PROMPT
+    return template.format(language=language or "unknown language",
+                           transcript=shorten(transcript, SPEECH_TRANSCRIPT_MAX_CHARS))
+
+
+def clean_translation(text: str, max_sentences: int = TR_MAX_SENTENCES) -> str:
+    """At most `max_sentences` sentences: an exact repeat of an earlier sentence is dropped, and
+    so is a last fragment the token limit cut off (when something complete precedes it)."""
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", " ".join(text.split())) if x]
+    if len(sentences) > 1 and sentences[-1][-1] not in ".!?\"'\u201d":
+        sentences.pop()
+    kept: list[str] = []
+    for sent in sentences:
+        if sent not in kept:
+            kept.append(sent)
+    return " ".join(kept[:max_sentences])
 
 
 def is_singing(notes: str | None) -> bool:
@@ -293,13 +329,17 @@ class Captioner:
         new_tokens = out[0, inputs["input_ids"].shape[1]:]
         return self.processor.decode(new_tokens, skip_special_tokens=True).strip()
 
-    def generate_text(self, prompt: str, max_new_tokens: int) -> str:
-        """Greedy text-only reply (no frames) to `prompt`."""
+    def generate_text(self, prompt: str, max_new_tokens: int,
+                      repetition_penalty: float | None = None) -> str:
+        """Greedy text-only reply (no frames) to `prompt`; `repetition_penalty` (e.g. 1.15) is
+        passed to `generate` when given."""
         msgs = [{"role": "user", "content": [{"type": "text", "text": prompt}]}]
         text = self.processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(text=[text], return_tensors="pt").to(self.device)
+        extra = {"repetition_penalty": repetition_penalty} if repetition_penalty else {}
         with self.torch.inference_mode():
-            out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            out = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                                      **extra)
         return self.processor.decode(out[0, inputs["input_ids"].shape[1]:],
                                      skip_special_tokens=True).strip()
 

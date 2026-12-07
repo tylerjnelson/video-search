@@ -374,3 +374,162 @@ def test_composed_eval_variants_registered():
     assert {"composed", "composed_novis", "composed_hybrid"} <= set(ev.VARIANTS)
     assert ev.VARIANTS["composed_hybrid"].retrievers == {"vector", "keyword"}
     assert not {"composed", "composed_novis"} & set(ev.DEFAULT_VARIANTS)
+
+
+# ------------------------------------------------------------------ composed_tr
+
+def set_lang(con, video_sha, lang):
+    con.execute("UPDATE videos SET speech_lang=? WHERE sha256=?", (lang, video_sha))
+    con.commit()
+
+
+def test_tr_prompt_rules_text():
+    p = caption.tr_prompt("konnichiwa " * 400, "Japanese")
+    assert p.startswith("Transcript (Japanese):\n") and p.count("konnichiwa") < 400
+    for part in ("in English", "at most 2 short sentences", "what is said and what it is about",
+                 "Do not describe feelings, tone, mood or intentions unless the words themselves say them",
+                 "Do not add facts that are not in the words", "No preamble"):
+        assert part in p
+    s = caption.tr_prompt("la la", "Spanish", singing=True)
+    assert s.startswith("Song lyrics (Spanish):") and "one short sentence" in s
+    assert "Do not add facts that are not in the words" in s and "feelings" in s
+    assert caption.TR_MAX_NEW_TOKENS == 60 and caption.TR_REPETITION_PENALTY == 1.15
+
+
+def test_clean_translation():
+    c = caption.clean_translation
+    assert c("He greets. He leaves. He sleeps.") == "He greets. He leaves."
+    assert c("He greets. He greets. He leaves.") == "He greets. He leaves."
+    assert c("He greets. He leav") == "He greets."
+    assert c("He greets and") == "He greets and"          # a lone fragment is kept
+    assert c("  A   b.\n C d. ") == "A b. C d."
+    assert c("") == ""
+
+
+def test_generate_text_passes_the_repetition_penalty():
+    class Tensor:
+        shape = (1, 2)
+
+        def __getitem__(self, k):
+            return self
+
+    class Inputs(dict):
+        def to(self, device):
+            return self
+
+    class Model:
+        kwargs = None
+
+        def generate(self, **kw):
+            Model.kwargs = kw
+
+            class Out:
+                def __getitem__(s, k):
+                    return [1]
+            return Out()
+
+    class Proc:
+        def apply_chat_template(self, *a, **k):
+            return "t"
+
+        def __call__(self, **k):
+            return Inputs(input_ids=Tensor())
+
+        def decode(self, ids, skip_special_tokens):
+            return " ok "
+
+    class Torch:
+        import contextlib
+        inference_mode = staticmethod(contextlib.nullcontext)
+
+    cap = object.__new__(caption.Captioner)
+    cap.model, cap.processor, cap.torch, cap.device = Model(), Proc(), Torch, "cpu"
+    assert cap.generate_text("p", 60, repetition_penalty=1.15) == "ok"
+    assert Model.kwargs["repetition_penalty"] == 1.15 and Model.kwargs["do_sample"] is False
+    assert Model.kwargs["max_new_tokens"] == 60
+    cap.generate_text("p", 60)
+    assert "repetition_penalty" not in Model.kwargs
+
+
+def test_variant_text_composed_tr():
+    args = ("Hola", "SALE", "Spanish", "fast speech in Spanish", None, "Two men talk.",
+            "They greet each other.")
+    assert ex.variant_text("composed_tr", *args).splitlines() == [
+        "Description: Two men talk.", "Speech summary (English): They greet each other.",
+        "Audio: fast speech in Spanish", "Speech (Spanish): Hola", "On-screen text: SALE"]
+    assert ex.variant_text("composed_tr", "Hola", None, "Spanish", None, None, "A cat.", "") \
+        == "Description: A cat.\nSpeech (Spanish): Hola"
+    assert ex.variant_text("composed_tr", None, None, None, None, None, None, None) == ""
+
+
+@needs_ffmpeg
+def test_speech_tr_skips_english_and_summarises_other_languages(library, fake_captioner):
+    cfg, con = library
+    sidecars = cfg.folders.sidecars
+    s0, s1 = shas(con)
+    set_lang(con, s0, "en")
+    set_lang(con, s1, "ja")
+    fake_captioner.text_reply = "He greets. He greets. He leaves. He sleeps."
+    fake_captioner.calls.clear()
+    r = ex.run_speech_tr(cfg, con)
+    assert (r.done, r.failed, r.clips) == (2, 0, 1)
+    assert len(fake_captioner.text_calls) == 1 and fake_captioner.calls == []
+    prompt, tokens = fake_captioner.text_calls[0]
+    assert "Transcript (Japanese)" in prompt and "in English" in prompt
+    assert tokens == 60 and fake_captioner.text_penalties == [1.15]
+    assert ex.load_summary_tr(sidecars, s0) == {0: ""}
+    assert ex.load_summary_tr(sidecars, s1) == {0: "He greets. He leaves."}
+    assert not (sidecars / s1 / "exp" / "speech_summary.json").exists()
+    assert ex.run_speech_tr(cfg, con).done == 0          # resumes
+
+
+@needs_ffmpeg
+def test_speech_tr_unknown_language_and_empty_transcript_are_skipped(library, fake_captioner):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "unknown")
+    set_lang(con, s1, "es")
+    con.execute("UPDATE clips SET transcript='' WHERE video_id=(SELECT id FROM videos WHERE sha256=?)", (s1,))
+    con.commit()
+    assert ex.run_speech_tr(cfg, con).clips == 0
+    assert fake_captioner.text_calls == []
+
+
+@needs_ffmpeg
+def test_speech_tr_singing_is_marked_as_lyrics(library, fake_captioner):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "es")
+    set_lang(con, s1, "en")
+    path = cfg.folders.sidecars / s0 / "audio.json"
+    data = json.loads(path.read_text())
+    data["clips"]["0"]["notes"] = "singing in Spanish"
+    path.write_text(json.dumps(data))
+    ex.run_speech_tr(cfg, con)
+    assert ex.load_summary_tr(cfg.folders.sidecars, s0)[0].startswith("Song lyrics in Spanish: ")
+    assert "Song lyrics (Spanish)" in fake_captioner.text_calls[0][0]
+
+
+@needs_ffmpeg
+def test_embed_composed_tr(library, fake_embedder, fake_captioner, config_file):
+    cfg, con = library
+    s0, s1 = shas(con)
+    set_lang(con, s0, "en")
+    set_lang(con, s1, "ja")
+    assert ex.run_embed(cfg, con, "composed_tr").failed == 2          # nothing yet
+    assert main(["-c", str(config_file), "experiment", "caption-visual"]) == 0
+    assert ex.run_embed(cfg, con, "composed_tr", force=True).failed == 2   # no speech_tr yet
+    assert main(["-c", str(config_file), "experiment", "speech-tr"]) == 0
+    fake_embedder.calls.clear()
+    assert ex.run_embed(cfg, con, "composed_tr", force=True).done == 2
+    texts = [c[2] for c in fake_embedder.calls]
+    assert sum("Speech summary (English)" in t for t in texts) == 1
+    assert all(t.startswith("Description: A red square") for t in texts)
+    assert main(["-c", str(config_file), "experiment", "embed", "--name", "composed_tr"]) == 0
+
+
+def test_composed_tr_eval_variants_registered():
+    assert {"composed_tr", "composed_tr_hybrid"} <= set(ev.VARIANTS)
+    assert ev.VARIANTS["composed_tr"].retrievers == {"vector"}
+    assert ev.VARIANTS["composed_tr_hybrid"].retrievers == {"vector", "keyword"}
+    assert not {"composed_tr", "composed_tr_hybrid"} & set(ev.DEFAULT_VARIANTS)

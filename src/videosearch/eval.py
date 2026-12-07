@@ -191,6 +191,11 @@ VARIANTS: dict[str, Variant] = {v.name: v for v in (
             description="vector only; like composed without the speech summary"),
     Variant("composed_nosum_hybrid", matrix=matrix_loader("composed_nosum"),
             description="composed_nosum vectors + keyword"),
+    Variant("composed_tr", retrievers=frozenset({"vector"}), matrix=matrix_loader("composed_tr"),
+            description="vector only; like composed, the speech summary is an English rendering "
+                        "of non-English speech only"),
+    Variant("composed_tr_hybrid", matrix=matrix_loader("composed_tr"),
+            description="composed_tr vectors + keyword"),
 )}
 
 DEFAULT_VARIANTS = ("hybrid", "vector", "keyword", "hybrid_equal")   # the experiments are asked for
