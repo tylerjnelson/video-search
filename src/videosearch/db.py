@@ -282,6 +282,61 @@ MIGRATIONS: list[str] = [
         UNIQUE (video_id, idx)
     );
     """,
+    # 12 -> 13: words the second speech model heard that the main transcript lacks (`heard`),
+    # as a column of both keyword indexes, so the FTS tables and their triggers are rebuilt.
+    """
+    ALTER TABLE clips ADD COLUMN heard TEXT;
+
+    DROP TRIGGER clips_fts_ai;
+    DROP TRIGGER clips_fts_au;
+    DROP TRIGGER clips_fts_ad;
+    DROP TRIGGER videos_fts_name;
+    DROP TABLE clips_fts;
+    DROP TABLE clips_fts_tri;
+    CREATE VIRTUAL TABLE clips_fts USING fts5(
+        transcript, heard, ocr_text, caption, subjects, file_name,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    CREATE VIRTUAL TABLE clips_fts_tri USING fts5(
+        transcript, heard, ocr_text, caption, subjects, file_name,
+        tokenize = 'trigram'
+    );
+    CREATE TRIGGER clips_fts_ai AFTER INSERT ON clips BEGIN
+        INSERT INTO clips_fts(rowid, transcript, heard, ocr_text, caption, subjects, file_name)
+            SELECT new.id, new.transcript, new.heard, new.ocr_text, new.caption, new.subjects,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+        INSERT INTO clips_fts_tri(rowid, transcript, heard, ocr_text, caption, subjects, file_name)
+            SELECT new.id, new.transcript, new.heard, new.ocr_text, new.caption, new.subjects,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+    END;
+    CREATE TRIGGER clips_fts_au AFTER UPDATE OF transcript, heard, ocr_text, caption, subjects ON clips BEGIN
+        DELETE FROM clips_fts WHERE rowid = old.id;
+        DELETE FROM clips_fts_tri WHERE rowid = old.id;
+        INSERT INTO clips_fts(rowid, transcript, heard, ocr_text, caption, subjects, file_name)
+            SELECT new.id, new.transcript, new.heard, new.ocr_text, new.caption, new.subjects,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+        INSERT INTO clips_fts_tri(rowid, transcript, heard, ocr_text, caption, subjects, file_name)
+            SELECT new.id, new.transcript, new.heard, new.ocr_text, new.caption, new.subjects,
+                   (SELECT orig_name FROM videos WHERE id = new.video_id);
+    END;
+    CREATE TRIGGER clips_fts_ad AFTER DELETE ON clips BEGIN
+        DELETE FROM clips_fts WHERE rowid = old.id;
+        DELETE FROM clips_fts_tri WHERE rowid = old.id;
+        DELETE FROM clip_vec WHERE clip_id = old.id;
+    END;
+    CREATE TRIGGER videos_fts_name AFTER UPDATE OF orig_name ON videos BEGIN
+        UPDATE clips_fts SET file_name = new.orig_name
+            WHERE rowid IN (SELECT id FROM clips WHERE video_id = new.id);
+        UPDATE clips_fts_tri SET file_name = new.orig_name
+            WHERE rowid IN (SELECT id FROM clips WHERE video_id = new.id);
+    END;
+    INSERT INTO clips_fts(rowid, transcript, heard, ocr_text, caption, subjects, file_name)
+        SELECT c.id, c.transcript, c.heard, c.ocr_text, c.caption, c.subjects, v.orig_name
+        FROM clips c JOIN videos v ON v.id = c.video_id;
+    INSERT INTO clips_fts_tri(rowid, transcript, heard, ocr_text, caption, subjects, file_name)
+        SELECT c.id, c.transcript, c.heard, c.ocr_text, c.caption, c.subjects, v.orig_name
+        FROM clips c JOIN videos v ON v.id = c.video_id;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

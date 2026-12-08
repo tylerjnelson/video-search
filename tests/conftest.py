@@ -47,6 +47,35 @@ class FakeWhisper:
         return iter(segs), NS(language=self.language, language_probability=self.prob)
 
 
+class FakeSecondWhisper(FakeWhisper):
+    """The second speech model: says what the main one says until a test sets its own output."""
+
+    def __init__(self, main: FakeWhisper):
+        self.main = main
+        self.calls = 0
+
+    def __getattr__(self, name):      # segments, language, prob: the main model's until set here
+        if name in ("segments", "language", "prob"):
+            return getattr(self.main, name)
+        raise AttributeError(name)
+
+
+class FakeBothModels:
+    """`large-v3` loads as one object that transcribes like the main fake and translates like the translator."""
+
+    def __init__(self, main: FakeWhisper, translator):
+        self.main, self.translator = main, translator
+        self.translated = False
+
+    def transcribe(self, audio, **kwargs):
+        if kwargs.get("task") == "translate":
+            if not self.translated:   # the translator's `loads` counts the models used to translate
+                self.translated = True
+                self.translator.loads += 1
+            return self.translator.transcribe(audio, **kwargs)
+        return self.main.transcribe(audio, **kwargs)
+
+
 class FakeTranslator:
     """Stands in for Whisper's translate task (the large model) so tests never load it."""
 
@@ -64,19 +93,25 @@ class FakeTranslator:
 
 
 @pytest.fixture(autouse=True)
-def fake_whisper(monkeypatch, fake_translator):
-    """Default stages get a fake Whisper (and fake translator for the large model); tests can
+def fake_whisper(monkeypatch, fake_translator, fake_whisper_second):
+    """Default stages get a fake `large-v3` (the main speech model, also the translator) and a fake
+    `large-v3-turbo` (the second speech model, same output unless a test sets it); tests can
     change their output."""
     fake = FakeWhisper()
+    fake_whisper_second.main = fake
 
     def load(name=None):
         if name == "large-v3":
-            fake_translator.loads += 1
-            return fake_translator
-        return fake
+            return FakeBothModels(fake, fake_translator)
+        return fake_whisper_second
 
     monkeypatch.setattr("videosearch.transcribe.load_model", load)
     return fake
+
+
+@pytest.fixture
+def fake_whisper_second():
+    return FakeSecondWhisper(FakeWhisper())
 
 
 @pytest.fixture

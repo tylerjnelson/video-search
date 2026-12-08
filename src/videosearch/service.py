@@ -117,7 +117,7 @@ class JobManager:
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None,
               full: bool = False) -> dict:
-        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "subjects", "actions", "characters", "names", "audio" or "translate"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "subjects", "actions", "characters", "names", "audio", "translate" or "transcribe"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
@@ -272,7 +272,7 @@ class ConfirmBody(BaseModel):
 
 
 class BackfillOptions(_Options):
-    stage: Literal["embed", "caption", "subjects", "actions", "characters", "names", "audio", "translate"]
+    stage: Literal["embed", "caption", "subjects", "actions", "characters", "names", "audio", "translate", "transcribe"]
 
 
 # --------------------------------------------------------------------------- app
@@ -673,7 +673,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
 
     @app.post("/api/upgrade")
     def api_upgrade(opts: _Options | None = None):
-        """Run the out-of-date translate, audio, caption and embed stages on library files."""
+        """Run the out-of-date transcribe, translate, audio, caption and embed stages on library files."""
         opts = opts or _Options()
         return start_job("upgrade", opts.limit, opts.until)
 
@@ -789,7 +789,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                         "failed": by_status.get("failed", 0), "missing": missing,
                         "possible_duplicates": possible, "clips": clips,
                         "searchable_clips": searcher.clip_count},
-            "out_of_date": {"translate": {"videos": len(stale.get("translate", []))},
+            "out_of_date": {"transcribe": {"videos": len(stale.get("transcribe", []))},
+                            "translate": {"videos": len(stale.get("translate", []))},
                             "audio": {"videos": len(stale.get("audio", []))},
                             "caption": {"videos": len(stale.get("caption", []))},
                             "subjects": {"videos": len(stale.get("subjects", []))},

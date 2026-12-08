@@ -35,7 +35,7 @@ MAX_LENGTH = 8192         # model input cap, in tokens
 TEXT_MAX_TOKENS = 1500    # 32 frames take ~5.8k tokens; this leaves room for the rest
 DOC_INSTRUCTION = "Represent the user's input."
 QUERY_INSTRUCTION = "Retrieve videos relevant to the query."
-TEXT_FORMAT = "composed-wtr:v1"  # bump when the layout of `clip_text` changes
+TEXT_FORMAT = "composed-wtrh:v1"  # bump when the layout of `clip_text` changes
 
 
 def settings() -> dict:
@@ -63,12 +63,14 @@ def frame_count(duration: float, src_fps: float | None) -> int:
 
 
 def clip_text(caption: str | None, notes: str | None, transcript: str | None,
-              language: str | None, ocr_text: str | None, translation: str | None = None) -> str:
+              language: str | None, ocr_text: str | None, translation: str | None = None,
+              heard: str | None = None) -> str:
     """The text part of a clip's embedding input, one line per part, empty parts left out:
 
         Description: <visual caption>
         Audio: <audio notes>
         Speech (<Language>): <transcript>      (`Speech: ...` when the language is unknown)
+        Speech (also heard): <words>          (what the second speech model heard that the first did not)
         Speech (English translation): <translation>   (non-English speech only)
         On-screen text: <on-screen text>
     """
@@ -80,6 +82,9 @@ def clip_text(caption: str | None, notes: str | None, transcript: str | None,
     if transcript and transcript.strip():
         label = f"Speech ({language})" if language else "Speech"
         parts.append(f"{label}: {transcript.strip()}")
+    if heard and heard.strip():
+        parts.append(f"Speech (also heard): {heard.strip()}")
+    if transcript and transcript.strip():
         if translation and translation.strip():
             parts.append(f"Speech (English translation): {translation.strip()}")
     if ocr_text and ocr_text.strip():

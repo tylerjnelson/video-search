@@ -8,7 +8,7 @@ Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (translate, audio, caption, names, subjects, actions, characters, embed) can be
+changed after files were ingested (transcribe, translate, audio, caption, names, subjects, actions, characters, embed) can be
 back-filled on files already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
@@ -106,51 +106,69 @@ class ProbeStage(Stage):
 
 
 class TranscribeStage(Stage):
-    """Speech-to-text and spoken language; writes `transcript.json`."""
+    """Speech-to-text and spoken language with two Whisper models; writes `transcript.json`.
+
+    The main transcript is at the top level of the file, the other model's in `second` (see
+    `transcribe.choose_main`). Clip rows get the main text (`clips.transcript`) and the second
+    model's extra words (`clips.heard`): written by the segment stage for a new file, and here
+    for a file that already has clips, in place on the clip boundaries it has (the clip rows
+    and everything built per clip stay; the stages that read the transcript are redone).
+    """
 
     name = "transcribe"
-    version = "1"
+    version = "2"  # 2: two models (large-v3 main, large-v3-turbo second), credit lines dropped, heard text
+    backfillable = True
 
     def __init__(self, model_factory=None):
         self._factory = model_factory
-        self.model = None
+        self.models = None
 
     def load(self) -> None:
-        self.model = (self._factory or transcribe.load_model)()
+        load = self._factory or transcribe.load_model
+        self.models = (load(transcribe.MODEL), load(transcribe.SECOND_MODEL))
 
     def unload(self) -> None:
-        self.model = None
+        self.models = None
         _free_gpu()
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         acodec = con.execute("SELECT acodec FROM videos WHERE id=?", (video.id,)).fetchone()[0]
         if acodec:
-            result = transcribe.transcribe(self.model, transcribe.extract_audio(video.path))
+            result = transcribe.transcribe_both(*self.models, transcribe.extract_audio(video.path))
         else:
             result = {"language": transcribe.UNKNOWN, "language_prob": 0.0,
                       "segments": [], "discarded": None, "no_audio": True}
-        write_json(video.sidecars / "transcript.json", {
-            "version": self.version, "model": transcribe.MODEL, **result,
-        })
+        data = {"version": self.version, "model": result.get("main_model", transcribe.MODEL),
+                **result}
+        write_json(video.sidecars / "transcript.json", data)
         con.execute(
             "UPDATE videos SET speech_lang=?, speech_lang_prob=? WHERE id=?",
             (result["language"], result["language_prob"], video.id),
         )
+        clips = _clips(con, video.id)   # a file that was segmented already: update them in place
+        con.executemany(
+            "UPDATE clips SET transcript=?, heard=? WHERE video_id=? AND idx=?",
+            [(transcribe.clip_text(data, start, end), transcribe.heard_text(data, start, end),
+              video.id, idx) for idx, start, end in clips])
         if result["discarded"]:
             log.info("transcribe %s: discarded (%s): %r", video.path.name,
                      result["discarded"]["reason"], result["discarded"]["text"][:80])
-        log.debug("transcribe %s: %s %.2f, %d segment(s)", video.path.name,
-                  result["language"], result["language_prob"], len(result["segments"]))
+        log.debug("transcribe %s: %s %.2f, %d segment(s), %s", video.path.name,
+                  result["language"], result["language_prob"], len(result["segments"]),
+                  result.get("choice", "no audio"))
 
 
 class SegmentStage(Stage):
     """Split the video into clips; writes `clips.json` and the `clips` rows.
 
-    Each clip row also gets the transcript words that fall inside it.
+    Each clip row also gets the transcript words that fall inside it, and the extra words of
+    the second speech model (`heard`).
     """
 
     name = "segment"
     version = "2"
+    # Not redone when the transcript is: the transcribe back-fill updates the clips in place.
+    needs = ("probe",)
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         duration = con.execute("SELECT duration FROM videos WHERE id=?", (video.id,)).fetchone()[0]
@@ -177,9 +195,11 @@ class SegmentStage(Stage):
         })
         con.execute("DELETE FROM clips WHERE video_id=?", (video.id,))
         con.executemany(
-            "INSERT INTO clips(video_id, idx, start_s, end_s, transcript) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO clips(video_id, idx, start_s, end_s, transcript, heard) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             [
-                (video.id, i, c.start, c.end, transcribe.clip_text(transcript, c.start, c.end))
+                (video.id, i, c.start, c.end, transcribe.clip_text(transcript, c.start, c.end),
+                 transcribe.heard_text(transcript, c.start, c.end))
                 for i, c in enumerate(clips)
             ],
         )
@@ -244,7 +264,7 @@ class OcrStage(Stage):
 
     name = "ocr"
     version = "2"  # 2: Han, kana and Hangul weigh more toward the text-language minimum
-    needs = ("probe", "transcribe", "segment")  # not the translation
+    needs = ("probe", "segment")  # not the speech
 
     def __init__(self, reader_factory=None):
         self._factory = reader_factory
@@ -274,7 +294,7 @@ class ThumbStage(Stage):
 
     name = "thumbs"
     version = "1"
-    needs = ("probe", "transcribe", "segment")  # not the translation
+    needs = ("probe", "segment")  # not the speech
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         rows = []
@@ -627,14 +647,14 @@ class EmbedStage(Stage):
         language = audio.language_name(row["speech_lang"])
         notes = audio.load_notes(video.sidecars)
         rows = con.execute(
-            "SELECT id, idx, start_s, end_s, transcript, translation, ocr_text, caption FROM clips "
+            "SELECT id, idx, start_s, end_s, transcript, heard, translation, ocr_text, caption FROM clips "
             "WHERE video_id=? ORDER BY idx", (video.id,)).fetchall()
         vectors, info = [], {}
         for r in rows:
             vec, n, shortened = embed.embed_clip(
                 self.model, video.path, r["start_s"], r["end_s"], row["fps"],
                 embed.clip_text(r["caption"], notes.get(r["idx"]), r["transcript"], language,
-                                r["ocr_text"], r["translation"]))
+                                r["ocr_text"], r["translation"], r["heard"]))
             vectors.append(vec)
             info[str(r["idx"])] = {"frames": n, "text_shortened": shortened}
         arr = np.stack(vectors).astype(np.float16)

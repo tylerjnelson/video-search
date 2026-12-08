@@ -82,7 +82,16 @@ def test_clip_text_places_the_translation_after_the_speech_line():
         assert embed.clip_text("A cat.", None, "hi", None, None, empty) == "Description: A cat.\nSpeech: hi"
     # without speech there is nothing to translate
     assert embed.clip_text("A cat.", None, None, None, None, "hello") == "Description: A cat."
-    assert embed.TEXT_FORMAT == "composed-wtr:v1"
+    assert embed.TEXT_FORMAT == "composed-wtrh:v1"
+
+
+def test_clip_text_places_also_heard_after_the_speech_line():
+    full = embed.clip_text("A cat.", None, "bonjour", "French", None, "hello", " zorblat ")
+    assert full == ("Description: A cat.\nSpeech (French): bonjour\nSpeech (also heard): zorblat\n"
+                    "Speech (English translation): hello")
+    assert embed.clip_text(None, None, "", None, None, None, "zorblat") == "Speech (also heard): zorblat"
+    for empty in (None, "", "  "):
+        assert embed.clip_text("A cat.", None, "hi", None, None, None, empty) == "Description: A cat.\nSpeech: hi"
 
 
 def test_default_text_is_the_composed_wtr_experiment_text():
@@ -109,9 +118,9 @@ def test_settings_hash_follows_settings(monkeypatch):
 
 
 def test_text_format_is_part_of_the_embed_version(monkeypatch):
-    assert embed.settings()["text_format"] == embed.TEXT_FORMAT == "composed-wtr:v1"
+    assert embed.settings()["text_format"] == embed.TEXT_FORMAT == "composed-wtrh:v1"
     before = embed.settings_hash()
-    monkeypatch.setattr(embed, "TEXT_FORMAT", "composed-wtr:v2")
+    monkeypatch.setattr(embed, "TEXT_FORMAT", "composed-wtrh:v2")
     assert embed.settings_hash() != before
 
 
@@ -125,7 +134,7 @@ def test_stage_order_needs_and_versions():
     assert by["embed"].needs == ("probe", "transcribe", "segment", "translate", "ocr", "audio", "caption")
     assert by["translate"].needs == ("transcribe", "segment")
     assert by["audio"].needs == ("probe", "transcribe", "segment")
-    assert [n for n in names if by[n].backfillable] == ["translate", "audio", "caption", "names", "subjects", "actions", "characters", "embed"]
+    assert [n for n in names if by[n].backfillable] == ["transcribe", "translate", "audio", "caption", "names", "subjects", "actions", "characters", "embed"]
     # every stage is required and in pipeline_version
     for s in stages:
         others = [o for o in stages if o is not s]
@@ -354,7 +363,7 @@ def test_backfill_embeddings_and_status(env, tmp_path, fake_embedder, config_fil
 
     assert main(["-c", str(config_file), "status"]) == 0
     out = capsys.readouterr().out
-    assert "out of date (videos): translate 0, audio 0, caption 0, names 0, subjects 0, actions 0, characters 0, embed 2; 2 file(s) in all" in out
+    assert "out of date (videos): transcribe 0, translate 0, audio 0, caption 0, names 0, subjects 0, actions 0, characters 0, embed 2; 2 file(s) in all" in out
     assert "clips without a vector: 2" in out
 
     assert main(["-c", str(config_file), "embed", "--limit", "1"]) == 0

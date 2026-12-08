@@ -83,3 +83,43 @@ def test_migration_adds_the_nullable_translation_column(tmp_path: Path):
     assert db.schema_version(con) == db.SCHEMA_VERSION
     assert "translation" in {r[1] for r in con.execute("PRAGMA table_info(clips)")}
     assert con.execute("SELECT translation FROM clips").fetchone()[0] is None
+
+
+def test_migration_adds_heard_column_to_both_keyword_indexes(tmp_path):
+    import sqlite3
+
+    import sqlite_vec
+
+    path = tmp_path / "old.db"
+    raw = sqlite3.connect(path, isolation_level=None)
+    raw.enable_load_extension(True)
+    sqlite_vec.load(raw)
+    for version in range(12):                        # a database from before the column
+        raw.executescript(f"BEGIN;\n{db.MIGRATIONS[version]}\nPRAGMA user_version = {version + 1};\nCOMMIT;")
+    raw.execute("INSERT INTO videos(sha256, path, orig_name, size, mtime) VALUES ('s', 'p', 'n.mp4', 1, 0)")
+    raw.execute("INSERT INTO clips(video_id, idx, start_s, end_s, transcript, caption, subjects) "
+                "VALUES (1, 0, 0, 1, 'hello world', 'a red box', 'box')")
+    raw.close()
+
+    con = db.connect(path)
+    assert db.schema_version(con) == db.SCHEMA_VERSION >= 13
+    assert "heard" in {r[1] for r in con.execute("PRAGMA table_info(clips)")}
+    for table in ("clips_fts", "clips_fts_tri"):
+        cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
+        assert cols == ["transcript", "heard", "ocr_text", "caption", "subjects", "file_name"]
+
+    def hits(table, q):
+        return [r[0] for r in con.execute(f"SELECT rowid FROM {table} WHERE {table} MATCH ?", (q,))]
+
+    assert hits("clips_fts", "hello") == [1] and hits("clips_fts", "red") == [1]   # repopulated
+    assert hits("clips_fts", "mp4") == [1]                                         # file name kept
+    con.execute("UPDATE clips SET heard='zorblat quux'")                           # update trigger
+    assert hits("clips_fts", "zorblat") == [1] and hits("clips_fts_tri", "orbla") == [1]
+    assert hits("clips_fts", "hello") == [1]
+    con.execute("UPDATE clips SET heard='flarn'")
+    assert hits("clips_fts", "zorblat") == [] and hits("clips_fts", "flarn") == [1]
+    con.execute("INSERT INTO clips(video_id, idx, start_s, end_s, heard) VALUES (1, 1, 1, 2, 'glorp')")
+    assert hits("clips_fts", "glorp") == [2] and hits("clips_fts_tri", "glorp") == [2]   # insert trigger
+    con.execute("DELETE FROM clips WHERE idx=1")
+    assert hits("clips_fts", "glorp") == [] and hits("clips_fts_tri", "glorp") == []
+    con.close()

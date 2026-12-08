@@ -86,6 +86,16 @@ def test_keyword_only_exact_string_with_highlight(con):
     assert "«ZORBLAT-7731»" in res[0].snippet
 
 
+def test_keyword_search_finds_a_clip_by_a_word_only_in_heard(con):
+    cid = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="visuals", transcript="plain words")
+    con.execute("UPDATE clips SET heard='zorblat quux' WHERE id=?", (cid,))
+    add_clip(con, add_video(con, "b.mp4"), 0, vec_text="more", transcript="other words")
+    found = Searcher(con).search("zorblat")
+    assert ids(found)[0] == cid
+    assert found[0].ranks["keyword"] == 1 and found[0].snippet_is_match
+    assert "«zorblat»" in found[0].snippet
+
+
 def test_file_name_is_searchable(con):
     cid = add_clip(con, add_video(con, "holiday_beach_2020.mp4"), 0, vec_text="x", transcript="y")
     add_clip(con, add_video(con, "other.mp4"), 0, vec_text="z", transcript="w")

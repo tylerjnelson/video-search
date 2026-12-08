@@ -65,7 +65,7 @@ def stage_calls(monkeypatch):
 
 def test_nothing_is_out_of_date_after_a_full_ingest(library):
     _, con = library
-    assert out_of_date(con) == {"translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
+    assert out_of_date(con) == {"transcribe": [], "translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
 
 
 def test_out_of_date_counts_cascade_into_embed(library):
@@ -75,8 +75,8 @@ def test_out_of_date_counts_cascade_into_embed(library):
     age(con, "caption", [b])
     con.execute("DELETE FROM video_stages WHERE stage='embed' AND video_id=?", (c,))
     stale = out_of_date(con)
-    assert stale == {"translate": [], "audio": [a], "caption": [b], "names": [], "subjects": [], "actions": [a], "characters": [], "embed": [a, b, c]}   # old inputs make embed stale
-    assert list(stale) == ["translate", "audio", "caption", "names", "subjects", "actions", "characters", "embed"]
+    assert stale == {"transcribe": [], "translate": [], "audio": [a], "caption": [b], "names": [], "subjects": [], "actions": [a], "characters": [], "embed": [a, b, c]}   # old inputs make embed stale
+    assert list(stale) == ["transcribe", "translate", "audio", "caption", "names", "subjects", "actions", "characters", "embed"]
 
 
 def test_duplicates_and_unfinished_files_are_not_counted(library):
@@ -108,7 +108,7 @@ def test_upgrade_runs_audio_caption_embed_in_order(library, monkeypatch, fake_ca
     assert len(fake_captioner.calls) == 3 and len(fake_embedder.calls) == 3
     assert {c for (c,) in con.execute("SELECT caption FROM clips")} == {fake_captioner.text}
     assert {x[0] for x in con.execute("SELECT version FROM video_stages WHERE stage='caption'")} == {"3"}
-    assert out_of_date(con) == {"translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
+    assert out_of_date(con) == {"transcribe": [], "translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
     # files stay in the library and carry the current pipeline version
     assert len(list(cfg.folders.library.glob("*.mp4"))) == 3
     from videosearch.ingest import pipeline_version
@@ -145,9 +145,9 @@ def test_upgrade_limit_takes_the_first_files_for_every_stage(library, fake_capti
     assert (r.done, r.left_for_next_run) == (2, 1)
     assert r.stages == {"caption": 2, "embed": 2}
     first, second, third = video_ids(con)
-    assert out_of_date(con) == {"translate": [], "audio": [], "caption": [third], "names": [], "subjects": [], "actions": [], "characters": [], "embed": [third]}
+    assert out_of_date(con) == {"transcribe": [], "translate": [], "audio": [], "caption": [third], "names": [], "subjects": [], "actions": [], "characters": [], "embed": [third]}
     assert Ingest(cfg, con).upgrade(limit=2).done == 1
-    assert out_of_date(con) == {"translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
+    assert out_of_date(con) == {"transcribe": [], "translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
 
 
 def test_upgrade_failure_skips_the_later_stages_of_that_file(library, fake_captioner, fake_embedder,
@@ -225,7 +225,7 @@ def test_cli_upgrade_and_status(library, config_file, capsys, fake_captioner):
     age(con, "caption")
     age(con, "audio", [1])
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "out of date (videos): translate 0, audio 1, caption 3, names 0, subjects 0, actions 1, characters 0, embed 3; 3 file(s) in all (run `videosearch upgrade`)" \
+    assert "out of date (videos): transcribe 0, translate 0, audio 1, caption 3, names 0, subjects 0, actions 1, characters 0, embed 3; 3 file(s) in all (run `videosearch upgrade`)" \
         in capsys.readouterr().out
 
     assert main(["-c", str(config_file), "upgrade", "--limit", "1"]) == 0
@@ -289,7 +289,7 @@ def test_old_library_without_translations_is_out_of_date_and_upgrade_adds_them(
     con.execute("DELETE FROM video_stages WHERE stage IN ('translate', 'embed')")   # ingested before
     con.execute("UPDATE videos SET pipeline_version='old'")
     ids = video_ids(con)
-    assert out_of_date(con) == {"translate": ids, "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": ids}
+    assert out_of_date(con) == {"transcribe": [], "translate": ids, "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": ids}
     order = stage_calls(monkeypatch)
 
     r = Ingest(cfg, con).upgrade()
@@ -297,7 +297,7 @@ def test_old_library_without_translations_is_out_of_date_and_upgrade_adds_them(
     assert order == ["translate", "embed"]
     assert r.stages == {"translate": 3, "embed": 3} and r.done == 3
     assert fake_translator.loads == 0                            # nothing here needs the model
-    assert out_of_date(con) == {"translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
+    assert out_of_date(con) == {"transcribe": [], "translate": [], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": []}
     from videosearch.ingest import pipeline_version
     assert {v for (v,) in con.execute("SELECT pipeline_version FROM videos")} == \
         {pipeline_version(default_stages())}
@@ -306,4 +306,4 @@ def test_old_library_without_translations_is_out_of_date_and_upgrade_adds_them(
 def test_redoing_translate_redoes_embed_only(library):
     _, con = library
     age(con, "translate", [1])
-    assert out_of_date(con) == {"translate": [1], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": [1]}
+    assert out_of_date(con) == {"transcribe": [], "translate": [1], "audio": [], "caption": [], "names": [], "subjects": [], "actions": [], "characters": [], "embed": [1]}

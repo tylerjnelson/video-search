@@ -407,6 +407,29 @@ def cmd_audio(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "transcribe")
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).backfill("transcribe", limit=args.limit or None)
+    finally:
+        con.close()
+        lock.release()
+    print(f"transcribed {r.done} video(s), failed {r.failed}, missing from library "
+          f"{r.missing}, left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
 def cmd_translate(args: argparse.Namespace) -> int:
     from .ingest import Ingest
 
@@ -886,6 +909,14 @@ def build_parser() -> argparse.ArgumentParser:
     aud.add_argument("-v", "--verbose", action="store_true", help="debug output")
     aud.set_defaults(func=cmd_audio)
 
+    trs = sub.add_parser("transcribe", help="transcribe library files again with both speech models "
+                                            "(the clips keep their boundaries and ids; run "
+                                            "`upgrade` to redo the stages that build on the speech)")
+    trs.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    trs.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+    trs.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    trs.set_defaults(func=cmd_transcribe)
+
     trn = sub.add_parser("translate", help="add missing English translations of non-English speech "
                                            "to library files")
     trn.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
@@ -894,7 +925,7 @@ def build_parser() -> argparse.ArgumentParser:
     trn.set_defaults(func=cmd_translate)
 
     upg = sub.add_parser("upgrade", help="bring library files up to date: run the out-of-date "
-                                         "translate, audio, caption, names, subjects, actions, characters and embed stages, in that order")
+                                         "transcribe, translate, audio, caption, names, subjects, actions, characters and embed stages, in that order")
     upg.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     upg.add_argument("-v", "--verbose", action="store_true", help="debug output")

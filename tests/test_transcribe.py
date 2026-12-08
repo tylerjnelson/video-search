@@ -35,6 +35,22 @@ def test_guard_drops_stock_phrases(text):
     assert transcribe.hallucination_reason([seg(text), seg("you")], 0.9) == "stock phrase only"
 
 
+@pytest.mark.parametrize("text", [
+    "We'll be right back.", "we will be right back", "I'll be right back", "I'll see you next time!",
+    "See you next time.", "We\u2019ll see you next time", "Thank you for listening.", "Intro Music",
+    "outro music", "Transcription by CastingWords", "To be continued..."])
+def test_guard_drops_phrases_invented_on_instrumental_music(text):
+    assert transcribe.hallucination_reason([seg(text)], 0.9) == "stock phrase only"
+
+
+def test_second_model_text_of_only_music_phrases_is_rejected_too(fake_whisper, fake_whisper_second):
+    fake_whisper.segments = (("Intro Music", 0.0, 1.0),)
+    fake_whisper_second.segments = (("We'll be right back.", 0.0, 1.0), ("To be continued", 1.0, 2.0))
+    out = transcribe.transcribe_both(fake_whisper, fake_whisper_second, np.zeros(16000, np.float32))
+    assert out["segments"] == [] and out["discarded"] and out["second"]["discarded"]
+    assert out["second"]["segments"] == []
+
+
 def test_guard_keeps_stock_phrase_inside_real_speech():
     assert transcribe.hallucination_reason([seg("Thank you."), seg("Now the next part.")], 0.9) is None
 
@@ -187,3 +203,194 @@ def test_translate_stage_skips_english_and_silent_videos_without_loading_the_mod
     for sha, in con.execute("SELECT sha256 FROM videos").fetchall():
         t = json.loads((cfg.folders.sidecars / sha / "translation.json").read_text())
         assert t["segments"] == [] and set(t["clips"].values()) == {""}
+
+
+# ------------------------------------------------------------------ credit lines
+
+@pytest.mark.parametrize("text", [
+    "Subtitles by the Amara.org community", "Teksting av Zorblat Quux", "Transcription by CastingWords",
+    "Translated by quux", "Intro Music", " outro music. ", "🎵", "♪ ♪", "Subtitled by zorblat"])
+def test_credit_lines_are_recognised(text):
+    assert transcribe.is_credit_line(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Thank you.", "Music", "", "The subtitles by hand were slow", "La la ♪ la", "Introduction to music"])
+def test_ordinary_text_is_not_a_credit_line(text):
+    assert not transcribe.is_credit_line(text)
+
+
+def test_credit_segment_inside_real_speech_is_dropped(fake_whisper):
+    fake_whisper.segments = (("Quux quest begins.", 0.0, 1.0), ("Subtitles by the Amara.org community", 1.0, 2.0),
+                             ("Thank you.", 2.0, 3.0))
+    out = transcribe.transcribe(fake_whisper, np.zeros(16000, np.float32))
+    assert [s["text"] for s in out["segments"]] == ["Quux quest begins.", "Thank you."]
+    assert out["discarded"] is None
+
+
+def test_transcript_of_credit_lines_only_is_discarded(fake_whisper):
+    fake_whisper.segments = (("Intro Music", 0.0, 1.0), ("🎵", 1.0, 2.0))
+    out = transcribe.transcribe(fake_whisper, np.zeros(16000, np.float32))
+    assert out["segments"] == [] and out["language"] == transcribe.UNKNOWN
+    assert out["discarded"]["reason"] == "credit lines only" and "Intro Music" in out["discarded"]["text"]
+
+
+# ------------------------------------------------------------------ main transcript choice
+
+def res(language="en", prob=0.9, discarded=None, segments=(seg("zorblat"),)):
+    return {"language": language, "language_prob": prob, "segments": [] if discarded else list(segments),
+            "discarded": discarded}
+
+
+def test_large_model_is_main_by_default():
+    assert transcribe.choose_main(res(), res(prob=0.99)) == (False, transcribe.MODEL)
+    assert transcribe.choose_main(res(prob=0.95), res("de", 0.9))[0] is False   # languages differ, large surer
+    assert transcribe.choose_main(res(prob=0.9), res("de", 0.9))[0] is False   # equal: large stays
+
+
+def test_second_is_main_when_the_large_transcript_is_discarded():
+    gone = res(language="unknown", prob=0.3, discarded={"reason": "x", "text": "y"})
+    swap, why = transcribe.choose_main(gone, res())
+    assert swap and "discarded" in why
+    assert transcribe.choose_main(gone, gone)[0] is False      # both discarded: large stays
+    assert transcribe.choose_main(res(), gone)[0] is False
+
+
+def test_second_is_main_when_languages_differ_and_large_is_less_sure():
+    swap, why = transcribe.choose_main(res("km", 0.6), res("en", 0.98))
+    assert swap and "languages differ" in why and "km 0.60" in why
+    assert transcribe.choose_main(res("en", 0.98), res("km", 0.6))[0] is False
+    # an empty transcript has no language to compare
+    assert transcribe.choose_main(res("unknown", 0.2, segments=()), res("en", 0.98))[0] is False
+
+
+def test_transcribe_both_records_choice_and_second(fake_whisper, fake_whisper_second):
+    fake_whisper.segments = (("zorblat quux", 0.0, 1.0),)
+    fake_whisper_second.segments = (("zorblat quuz", 0.0, 1.0),)
+    audio = np.zeros(16000, np.float32)
+    out = transcribe.transcribe_both(fake_whisper, fake_whisper_second, audio)
+    assert out["main_model"] == transcribe.MODEL and out["choice"] == transcribe.MODEL
+    assert out["segments"][0]["text"] == "zorblat quux" and out["language"] == "en" and out["discarded"] is None
+    assert out["second"]["model"] == transcribe.SECOND_MODEL
+    assert out["second"]["segments"][0]["text"] == "zorblat quuz"
+    assert set(out["second"]) == {"model", "language", "language_prob", "segments", "discarded"}
+
+    fake_whisper_second.language, fake_whisper_second.prob = "en", 0.98
+    fake_whisper.language, fake_whisper.prob = "km", 0.6     # odd language guessed by the large model
+    out = transcribe.transcribe_both(fake_whisper, fake_whisper_second, audio)
+    assert out["main_model"] == transcribe.SECOND_MODEL and out["language"] == "en"
+    assert out["segments"][0]["text"] == "zorblat quuz" and out["second"]["model"] == transcribe.MODEL
+    assert "languages differ" in out["choice"]
+
+
+# ------------------------------------------------------------------ also heard
+
+def words_seg(text, start=0.0, end=4.0):
+    ws = text.split()
+    step = (end - start) / len(ws)
+    return {"start": start, "end": end, "text": text, "words": [
+        {"start": start + i * step, "end": start + (i + 1) * step, "word": " " + w} for i, w in enumerate(ws)]}
+
+
+def two(main, second, **kw):
+    return {"segments": [words_seg(main, **kw)], "second": {"segments": [words_seg(second, **kw)]}}
+
+
+def test_heard_text_keeps_only_words_the_main_transcript_lacks():
+    t = two("the zorblat quest", "the Zorblat, quux quest quux!")
+    assert transcribe.heard_text(t, 0, 10) == "quux"          # order kept, duplicates dropped
+
+
+def test_heard_text_compares_whole_words_not_substrings_for_latin():
+    assert transcribe.heard_text(two("other zorblat", "the zorblat"), 0, 10) == "the"
+
+
+def test_heard_text_for_unspaced_scripts_uses_substrings():
+    t = two("今日は会議があります", "今日 会議 夕食 あります")
+    assert transcribe.heard_text(t, 0, 10) == "夕食"
+
+
+def test_heard_text_uses_the_clip_span():
+    t = two("one two three four", "one two three five")
+    assert transcribe.heard_text(t, 0, 3) == ""
+    assert transcribe.heard_text(t, 3, 4) == "five"
+
+
+def test_heard_text_empty_without_a_usable_second_transcript():
+    assert transcribe.heard_text({"segments": [words_seg("a b")]}, 0, 10) == ""
+    assert transcribe.heard_text({"segments": [words_seg("a b")], "second": {"segments": []}}, 0, 10) == ""
+    assert transcribe.heard_text(two("same words", "same words"), 0, 10) == ""
+
+
+# ------------------------------------------------------------------ stages
+
+@needs_ffmpeg
+def test_segment_stage_writes_heard_and_transcript_json_has_second(env, tmp_path, fake_whisper, fake_whisper_second):
+    cfg, con = env
+    fake_whisper.segments = (("zorblat quest", 0.0, 0.8),)
+    fake_whisper_second.segments = (("zorblat quux quest", 0.0, 0.8),)
+    drop(make_video(tmp_path / "talk.mp4"), cfg.folders.inbox)
+
+    assert Ingest(cfg, con).run().done == 1
+
+    row = con.execute("SELECT transcript, heard FROM clips").fetchone()
+    assert (row["transcript"], row["heard"]) == ("zorblat quest", "quux")
+    sha = con.execute("SELECT sha256 FROM videos").fetchone()[0]
+    t = json.loads((cfg.folders.sidecars / sha / "transcript.json").read_text())
+    assert t["model"] == t["main_model"] == transcribe.MODEL and t["second"]["model"] == transcribe.SECOND_MODEL
+    assert con.execute("SELECT COUNT(*) FROM clips_fts WHERE clips_fts MATCH 'quux'").fetchone()[0] == 1
+
+
+@needs_ffmpeg
+def test_old_sidecar_without_second_gives_empty_heard(env, tmp_path):
+    from videosearch.ingest import SegmentStage, Video
+
+    cfg, con = env
+    vid = con.execute("INSERT INTO videos(sha256, path, orig_name, size, mtime, duration) "
+                      "VALUES ('s', ?, 'v.mp4', 1, 0, 2.0)", (str(tmp_path / "v.mp4"),)).lastrowid
+    side = tmp_path / "side"
+    side.mkdir()
+    (side / "transcript.json").write_text(json.dumps({"segments": [words_seg("old words", 0, 1)]}))
+    SegmentStage().run(con, Video(vid, tmp_path / "v.mp4", "s", side))
+    row = con.execute("SELECT transcript, heard FROM clips").fetchone()
+    assert (row["transcript"], row["heard"]) == ("old words", "")
+
+
+@needs_ffmpeg
+def test_transcribe_backfill_updates_clips_in_place(env, tmp_path, fake_whisper, fake_whisper_second,
+                                                    fake_translator, fake_embedder):
+    from videosearch.ingest import out_of_date
+
+    cfg, con = env
+    drop(make_video(tmp_path / "talk.mp4"), cfg.folders.inbox)
+    assert Ingest(cfg, con).run().done == 1
+    before = [tuple(r) for r in con.execute("SELECT id, idx, start_s, end_s FROM clips")]
+    # an old-style library: transcribe at version 1, one speech model, no heard text
+    con.execute("UPDATE video_stages SET version='1' WHERE stage='transcribe'")
+    con.execute("UPDATE clips SET transcript='old', heard=NULL")
+    con.execute("UPDATE videos SET speech_lang='fr', speech_lang_prob=0.1")
+    fake_whisper.segments = (("zorblat quest", 0.0, 0.8),)
+    fake_whisper_second.segments = (("zorblat quux quest", 0.0, 0.8),)
+    stale = out_of_date(con)
+    assert stale["transcribe"] == [1] and stale["translate"] == [1] and stale["embed"] == [1]
+    assert "segment" not in stale and "ocr" not in stale
+
+    r = Ingest(cfg, con).backfill("transcribe")
+
+    assert r.done == 1 and r.failed == 0
+    assert [tuple(x) for x in con.execute("SELECT id, idx, start_s, end_s FROM clips")] == before
+    row = con.execute("SELECT transcript, heard FROM clips").fetchone()
+    assert (row["transcript"], row["heard"]) == ("zorblat quest", "quux")
+    v = con.execute("SELECT sha256, speech_lang, speech_lang_prob, pipeline_version FROM videos").fetchone()
+    assert (v["speech_lang"], v["speech_lang_prob"]) == ("en", 0.95)
+    t = json.loads((cfg.folders.sidecars / v["sha256"] / "transcript.json").read_text())
+    assert t["version"] == "2" and t["second"]["segments"][0]["text"] == "zorblat quux quest"
+    assert con.execute("SELECT COUNT(*) FROM clips_fts WHERE clips_fts MATCH 'quux'").fetchone()[0] == 1
+    # translate and embed are out of date now; the clip-building stages are not redone
+    stale = out_of_date(con)
+    assert stale["transcribe"] == [] and stale["translate"] == [1] and stale["embed"] == [1]
+    assert {s for (s,) in con.execute("SELECT stage FROM video_stages")} >= {"segment", "ocr", "thumbs"}
+
+    up = Ingest(cfg, con).upgrade()
+    assert up.stages == {"translate": 1, "audio": 1, "actions": 1, "embed": 1} and up.done == 1
+    assert [tuple(x) for x in con.execute("SELECT id, idx, start_s, end_s FROM clips")] == before
