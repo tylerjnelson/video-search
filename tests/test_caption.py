@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from videosearch import caption, db, frames
+from videosearch import caption, db, frames, names
 from videosearch.cli import main
 from videosearch.config import ensure_folders, load_config
 from videosearch.ingest import CaptionStage, Ingest, ThumbStage, Video, default_stages, pipeline_version
@@ -68,6 +68,20 @@ def test_save_thumb(tmp_path):
     assert cv2.imread(str(tmp_path / "t" / "0.jpg")).shape == (270, 480, 3)
 
 
+def test_stage_caption_clip_shows_eight_frames_at_max_side_640(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("videosearch.frames.clip_frames",
+                        lambda path, s, e, n, side: (seen.append((n, side)),
+                                                     [np.zeros((4, 4, 3), np.uint8)] * n)[1])
+
+    class Namer:
+        def name(self, images, prompt, max_new_tokens):
+            return f"{len(images)}|{prompt[:5]}|{max_new_tokens}"
+
+    assert caption.stage_caption_clip(Namer(), tmp_path / "v.mp4", 0.0, 2.0) == "8|These|160"
+    assert seen == [(8, 640)]
+
+
 def test_caption_clip_passes_frames_and_fps(tmp_path, fake_captioner):
     video = make_video(tmp_path / "r.mp4", seconds=2)
     assert caption.caption_clip(fake_captioner, video, 0.0, 2.0) == fake_captioner.text
@@ -108,7 +122,7 @@ def test_ingest_writes_thumbs_and_captions(env, tmp_path, fake_captioner):
     assert (cfg.folders.sidecars / sha / "thumbs" / "0.jpg").exists()
     assert clip["caption"] == fake_captioner.text
     out = json.loads((cfg.folders.sidecars / sha / "captions.json").read_text())
-    assert out["model"] == caption.MODEL and out["clips"] == {"0": fake_captioner.text}
+    assert out["model"] == names.NAMER_MODEL == caption.CAPTION_MODEL and out["clips"] == {"0": fake_captioner.text}
     assert len(fake_captioner.calls) == 1
 
 
@@ -124,20 +138,22 @@ def test_caption_is_required_and_part_of_the_pipeline_version(env, tmp_path, fak
     assert pipeline_version(default_stages()) != pipeline_version(without)
 
 
-def test_caption_stage_uses_the_visual_prompt_and_cleans_it(env, tmp_path, fake_captioner):
+def test_caption_stage_uses_the_time_ordered_prompt_and_cleans_it(env, tmp_path, fake_captioner,
+                                                                  fake_namer):
     cfg, con = env
     drop(make_video(tmp_path / "v.mp4"), cfg.folders.inbox)
     fake_captioner.text = "A man waves. The transcript says hello."
     Ingest(cfg, con).run()
-    # the stage's call is the plain one (defaults), whose prompt is the visual prompt
-    assert caption.PROMPT == caption.VISUAL_PROMPT and caption.MAX_NEW_TOKENS == caption.VISUAL_MAX_NEW_TOKENS
-    assert fake_captioner.prompts == []
+    # the stage asks the 8B model, with the time-ordered prompt, for eight frames
+    assert fake_namer.caption_calls == [(caption.CAPTION_FRAMES, caption.CAPTION_PROMPT, 160)]
     assert con.execute("SELECT caption FROM clips").fetchone()[0] == "A man waves."
     sha = con.execute("SELECT sha256 FROM videos").fetchone()[0]
     out = json.loads((cfg.folders.sidecars / sha / "captions.json").read_text())
-    assert out["prompt"] == caption.VISUAL_PROMPT and out["max_new_tokens"] == 140
+    assert out["prompt"] == caption.CAPTION_PROMPT and out["max_new_tokens"] == 160
+    assert (out["frames"], out["frame_max_side"], out["version"]) == (8, 640, "3")
     assert out["clips"] == {"0": "A man waves."} and out["uncleaned"] == {"0": fake_captioner.text}
-    assert "people or characters, what they do, the setting" in caption.PROMPT
+    assert "in time order" in caption.CAPTION_PROMPT and "first ..., then ..." in caption.CAPTION_PROMPT
+    assert "people, animals or characters, what they do, the setting" in caption.CAPTION_PROMPT
 
 
 def test_old_caption_version_is_redone_by_backfill_and_shown_by_status(env, tmp_path, fake_captioner,
@@ -150,7 +166,7 @@ def test_old_caption_version_is_redone_by_backfill_and_shown_by_status(env, tmp_
     fake_captioner.calls.clear()
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "out of date (videos): translate 0, audio 0, caption 1, subjects 0, actions 0, characters 0, names 0, embed 1; 1 file(s) in all" in capsys.readouterr().out
+    assert "out of date (videos): translate 0, audio 0, caption 1, names 0, subjects 0, actions 0, characters 0, embed 1; 1 file(s) in all" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("caption")
     assert (r.done, r.failed, r.missing) == (1, 0, 0)
     assert con.execute("SELECT caption FROM clips").fetchone()[0] == fake_captioner.text
@@ -159,7 +175,7 @@ def test_old_caption_version_is_redone_by_backfill_and_shown_by_status(env, tmp_
     assert Ingest(cfg, con).backfill("caption").done == 0          # nothing left
 
 
-def test_backfill_limit_missing_and_failure(env, tmp_path, fake_captioner, caplog):
+def test_backfill_limit_missing_and_failure(env, tmp_path, fake_captioner, fake_namer, caplog):
     cfg, con = env
     for color in ("red", "blue", "green"):
         drop(make_video(tmp_path / f"{color}.mp4", colors=(color,)), cfg.folders.inbox)
@@ -171,10 +187,10 @@ def test_backfill_limit_missing_and_failure(env, tmp_path, fake_captioner, caplo
     r = Ingest(cfg, con).backfill("caption", limit=2)
     assert (r.done, r.missing, r.left_for_next_run) == (1, 1, 1)
 
-    def broken(images, fps, prompt=None, max_new_tokens=None):
+    def broken(images, prompt=None, max_new_tokens=None):
         raise RuntimeError("model fell over")
 
-    fake_captioner.caption = broken
+    fake_namer.name = broken
     with caplog.at_level(logging.ERROR):
         r = Ingest(cfg, con).backfill("caption")
     assert (r.done, r.failed, r.missing) == (0, 1, 1)
@@ -208,7 +224,10 @@ def test_thumb_stage_drops_thumbnails_of_removed_clips(env, tmp_path):
 def test_caption_stage_comes_before_embed_and_is_required():
     stages = default_stages()
     names = [s.name for s in stages]
-    assert names[-6:] == ["caption", "subjects", "actions", "characters", "names", "embed"] and isinstance(stages[-6], CaptionStage)
+    assert names[-6:] == ["caption", "names", "subjects", "actions", "characters", "embed"] and isinstance(stages[-6], CaptionStage)
+    for later in ("subjects", "actions", "characters", "names"):    # none of them feeds the caption
+        assert "caption" not in (stages[names.index(later)].needs or ())
+    assert "caption" in stages[-1].needs and stages[-6].model_group == "namer"
     assert CaptionStage.backfillable and not hasattr(CaptionStage, "optional")
 
 

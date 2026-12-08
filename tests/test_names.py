@@ -194,17 +194,18 @@ def test_migration_adds_names_and_characters_columns(tmp_path):
 
 # ------------------------------------------------------------------ stages
 
-def test_stages_are_registered_after_actions_with_their_own_model_groups():
+def test_stages_are_registered_with_their_own_model_groups():
     stages = default_stages()
     order = [s.name for s in stages]
     by = {s.name: s for s in stages}
-    assert order.index("actions") + 1 == order.index("characters") == order.index("names") - 1 \
-        == order.index("embed") - 2
+    assert order.index("actions") + 1 == order.index("characters") == order.index("embed") - 1
+    assert order.index("caption") + 1 == order.index("names")      # one 8B load serves both
     for name, group in (("characters", "tagger"), ("names", "namer")):
         assert by[name].backfillable and by[name].version == "1"
         assert by[name].needs == ("segment",) and by[name].model_group == group
         assert name not in (by["embed"].needs or ())                          # not part of the embedding text
-    assert by["characters"].model_group != by["names"].model_group != by["caption"].model_group
+    assert by["caption"].model_group == by["names"].model_group == "namer"
+    assert by["characters"].model_group not in ("namer", by["subjects"].model_group)
 
 
 @pytest.fixture
@@ -295,7 +296,7 @@ def test_ingest_runs_both_stages_and_old_library_gets_them_through_the_command( 
     fake_captioner.calls.clear(); fake_embedder.calls.clear()
     fake_namer.calls.clear(); fake_character_tagger.calls.clear()
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "characters 3, names 3" in capsys.readouterr().out
+    assert "names 3, subjects 0, actions 0, characters 3" in capsys.readouterr().out
 
     assert main(["-c", str(config_file), "names", "--limit", "2"]) == 0
     out = capsys.readouterr().out

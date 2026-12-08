@@ -237,18 +237,25 @@ def fake_character_tagger(monkeypatch):
 class FakeNamer:
     """Stands in for the names model: the same reply for every clip."""
 
-    def __init__(self, reply="Zorblat from Quux Quest, Flarn logo"):
+    def __init__(self, reply="Zorblat from Quux Quest, Flarn logo", captioner=None):
         self.reply = reply
-        self.calls = []  # number of frames per clip
+        self.calls = []  # number of frames per clip (names prompt)
+        self.captioner = captioner  # its `text` is the reply to the caption prompt
+        self.caption_calls = []  # (number of frames, prompt, max_new_tokens) per caption call
 
     def name(self, images, prompt=None, max_new_tokens=None):
+        if prompt is not None and prompt.startswith("These are frames from one video clip"):
+            self.caption_calls.append((len(images), prompt, max_new_tokens))
+            # shown to the caption fake, whose `caption` tests may wrap (one call = one clip)
+            return self.captioner.caption(images, None, prompt=prompt, max_new_tokens=max_new_tokens)
         self.calls.append(len(images))
         return self.reply
 
 
 @pytest.fixture(autouse=True)
-def fake_namer(monkeypatch):
-    """Default stages get a fake names model; tests can change its reply."""
-    fake = FakeNamer()
+def fake_namer(monkeypatch, fake_captioner):
+    """Default stages get a fake 8B model; tests can change its names reply. Its caption reply
+    is `fake_captioner.text`."""
+    fake = FakeNamer(captioner=fake_captioner)
     monkeypatch.setattr("videosearch.names.load_namer", lambda device="cuda": fake)
     return fake

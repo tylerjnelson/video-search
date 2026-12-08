@@ -1,9 +1,12 @@
-"""Short visual caption per clip with Qwen3-VL-2B-Instruct.
+"""Short visual caption per clip, and the small captioner model for the other stages.
 
-The caption describes what is seen (people, what they do, setting, type of footage, and a
-brief quote of meaningful on-screen text). It is part of the embedding text, feeds keyword
-search and the results page, and is a required ingest stage. The helpers further down
-(rich caption, speech summary, English rendering) belong to the experiments.
+The ingest caption stage uses the 8B vision model of the names stage (`names.Namer`): it sees
+eight frames in time order and describes what is seen (people, what they do, setting, type of
+footage, a brief quote of meaningful on-screen text) in the order it happens. The caption is
+part of the embedding text, feeds keyword search and the results page, and is a required
+ingest stage. The 2B model (`Captioner`, Qwen3-VL-2B-Instruct) serves the subjects, actions and
+mouth stages and the experiments; the helpers further down (rich caption, speech summary,
+English rendering) belong to the experiments.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import frames
+from . import frames, names
 from .audio import LANGUAGE_NAMES
 
 log = logging.getLogger(__name__)
@@ -23,7 +26,24 @@ MODEL = "Qwen/Qwen3-VL-2B-Instruct"
 FRAMES = 8              # evenly spaced frames per clip
 FRAME_MAX_SIDE = 768
 
-# The ingest stage's caption: from the frames alone, no transcript or audio notes in the prompt.
+# The ingest stage's caption: the 8B model sees the frames as separate images, in time order,
+# and describes them in the order things happen. Frames alone: no transcript or audio notes in
+# the prompt. Greedy decoding.
+CAPTION_MODEL = names.NAMER_MODEL
+CAPTION_FRAMES = 8
+CAPTION_FRAME_MAX_SIDE = 640
+CAPTION_MAX_NEW_TOKENS = 160
+CAPTION_PROMPT = (
+    "These are frames from one video clip, in time order. Describe what is visually shown for "
+    "a search index, in 2-3 sentences, in the order it happens (first ..., then ...). Mention "
+    "the people, animals or characters, what they do, the setting and the type of footage "
+    "(e.g. video game, screen recording, selfie video). Say what is playing on any screen or "
+    "TV in view. Mention any sudden event. When a meaningful caption or message is visible on "
+    "screen, quote it briefly; skip usernames, handles and watermarks."
+)
+
+# The 2B model's visual prompt (the experiments' visual caption and the default of
+# `Captioner.caption`).
 VISUAL_MAX_NEW_TOKENS = 140   # greedy decoding
 VISUAL_PROMPT = (
     "Describe what is visually shown in this video for a search index, in 2-3 sentences. "
@@ -387,10 +407,16 @@ def caption_clip(captioner, path: Path, start: float, end: float, prompt: str | 
     images = frames.clip_frames(path, start, end, FRAMES, FRAME_MAX_SIDE)
     if not images:
         raise RuntimeError(f"no frames decoded for {start:.2f}-{end:.2f}s")
-    if prompt is None and max_new_tokens is None:  # the stage's call, as before
-        return captioner.caption(images, len(images) / (end - start))
     return captioner.caption(images, len(images) / (end - start), prompt=prompt,
                              max_new_tokens=max_new_tokens)
+
+
+def stage_caption_clip(namer, path: Path, start: float, end: float) -> str:
+    """The raw caption of one clip from the 8B model (`CAPTION_FRAMES` frames in time order)."""
+    images = frames.clip_frames(path, start, end, CAPTION_FRAMES, CAPTION_FRAME_MAX_SIDE)
+    if not images:
+        raise RuntimeError(f"no frames decoded for {start:.2f}-{end:.2f}s")
+    return namer.name(images, CAPTION_PROMPT, CAPTION_MAX_NEW_TOKENS)
 
 
 def subjects_clip(captioner, path: Path, start: float, end: float) -> str:

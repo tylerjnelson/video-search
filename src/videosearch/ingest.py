@@ -1,15 +1,15 @@
 """Ingest runner: register inbox files, run stages, move files out of the inbox.
 
 A run is stage-major: every stage processes the whole batch before the next
-stage starts, so each model is loaded once per batch (the subjects and actions stages reuse the captioner
-loaded for the caption stage). Each finished stage is
+stage starts, so each model is loaded once per batch (the names stage reuses the 8B model loaded for the
+caption stage, and the actions stage the captioner loaded for the subjects stage). Each finished stage is
 recorded in `video_stages`, so an interrupted run resumes where it stopped.
 Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (translate, audio, caption, subjects, actions, characters, names, embed) can be back-filled on files
-already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
+changed after files were ingested (translate, audio, caption, names, subjects, actions, characters, embed) can be
+back-filled on files already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
 A run can be stopped early by a time limit or a stop request (first Ctrl-C).
@@ -342,7 +342,7 @@ class AudioStage(Stage):
 
 
 class _SharedModel:
-    """A model that stages use one after the other (caption, subjects and actions)."""
+    """A model that stages use one after the other (caption and names; subjects and actions)."""
 
     def __init__(self) -> None:
         self.model = None
@@ -360,15 +360,19 @@ class _SharedModel:
 class CaptionStage(Stage):
     """Visual caption per clip; writes `captions.json` and `clips.caption`.
 
-    The caption comes from the frames alone (`caption.PROMPT`, cleaned by `clean_visual`) and
-    is part of the embedding text, so redoing this stage redoes `embed`.
+    The caption comes from the frames alone: the 8B model of the names stage sees eight frames
+    in time order (`caption.CAPTION_PROMPT`); the reply is cleaned by `clean_visual`. It is part
+    of the embedding text, so redoing this stage redoes `embed`.
     """
 
     name = "caption"
-    version = "2"  # 2: visual prompt (people, actions, setting, footage type, quoted on-screen text)
+    # 3: the 8B model of the names stage, eight frames at max side 640 as separate images, a
+    #    prompt that asks for the order things happen in
+    # 2: visual prompt (people, actions, setting, footage type, quoted on-screen text)
+    version = "3"
     backfillable = True
     needs = ("segment",)  # frames only: no transcript, on-screen text or audio notes
-    model_group = "captioner"
+    model_group = "namer"
 
     def __init__(self, model_factory=None, shared: _SharedModel | None = None):
         self._factory = model_factory
@@ -376,7 +380,7 @@ class CaptionStage(Stage):
         self.model = None
 
     def load(self) -> None:
-        self.model = self._shared.get(self._factory or caption.load_model)
+        self.model = self._shared.get(self._factory or names.load_namer)
 
     def unload(self) -> None:
         self.model = None
@@ -385,14 +389,15 @@ class CaptionStage(Stage):
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         captions, raw = {}, {}
         for idx, start, end in _clips(con, video.id):
-            text = caption.caption_clip(self.model, video.path, start, end)
+            text = caption.stage_caption_clip(self.model, video.path, start, end)
             captions[str(idx)] = caption.clean_visual(text)
             if captions[str(idx)] != text.strip():
                 raw[str(idx)] = text
         write_json(video.sidecars / "captions.json", {
-            "version": self.version, "model": caption.MODEL, "frames": caption.FRAMES,
-            "frame_max_side": caption.FRAME_MAX_SIDE, "max_new_tokens": caption.MAX_NEW_TOKENS,
-            "prompt": caption.PROMPT, "clips": captions, "uncleaned": raw,
+            "version": self.version, "model": caption.CAPTION_MODEL,
+            "frames": caption.CAPTION_FRAMES, "frame_max_side": caption.CAPTION_FRAME_MAX_SIDE,
+            "max_new_tokens": caption.CAPTION_MAX_NEW_TOKENS,
+            "prompt": caption.CAPTION_PROMPT, "clips": captions, "uncleaned": raw,
         })
         con.executemany(
             "UPDATE clips SET caption=? WHERE video_id=? AND idx=?",
@@ -564,16 +569,17 @@ class NamesStage(Stage):
     needs = ("segment",)
     model_group = "namer"
 
-    def __init__(self, model_factory=None):
+    def __init__(self, model_factory=None, shared: _SharedModel | None = None):
         self._factory = model_factory
+        self._shared = shared or _SharedModel()
         self.model = None
 
     def load(self) -> None:
-        self.model = (self._factory or names.load_namer)()
+        self.model = self._shared.get(self._factory or names.load_namer)
 
     def unload(self) -> None:
         self.model = None
-        _free_gpu()
+        self._shared.free()
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         out, rows = {}, []
@@ -649,13 +655,15 @@ def default_stages() -> list[Stage]:
     # Translation, OCR, thumbnails, audio notes, captions and embeddings work per clip, so they
     # run after segmentation. The embedding text holds the translation, caption and audio notes,
     # so it comes last.
-    # Subjects and actions follow the captions so the captioner model stays loaded for all three;
-    # actions come after transcription, segmentation and audio, whose output they use.
-    # Characters and names each load their own model, so they follow the captioner stages.
-    shared = _SharedModel()
+    # The caption and names stages share the 8B vision model, so they sit together; subjects and
+    # actions follow and share the 2B captioner (actions come after transcription, segmentation
+    # and audio, whose output they use). Characters load their own model, so they come last
+    # before the embedding.
+    shared_namer, shared = _SharedModel(), _SharedModel()
     return [ProbeStage(), TranscribeStage(), SegmentStage(), TranslateStage(), OcrStage(), ThumbStage(),
-            AudioStage(), CaptionStage(shared=shared), SubjectsStage(shared=shared),
-            ActionsStage(shared=shared), CharactersStage(), NamesStage(), EmbedStage()]
+            AudioStage(), CaptionStage(shared=shared_namer), NamesStage(shared=shared_namer),
+            SubjectsStage(shared=shared), ActionsStage(shared=shared), CharactersStage(),
+            EmbedStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -1223,7 +1231,7 @@ class Ingest:
 
     def upgrade(self, limit: int | None = None) -> UpgradeResult:
         """Bring library files up to date: run every out-of-date back-fillable stage, in
-        pipeline order (translate, audio, caption, subjects, actions, characters, names, embed), on the first `limit` out-of-date files.
+        pipeline order (translate, audio, caption, names, subjects, actions, characters, embed), on the first `limit` out-of-date files.
 
         Each model loads once per stage. A file where a stage failed skips its later stages
         (they would build on stale output) and is tried again on the next upgrade."""

@@ -67,7 +67,7 @@ def test_caption2_never_touches_the_normal_caption(library, fake_captioner):
     sha = shas(con)[0]
     normal_json = (cfg.folders.sidecars / sha / "captions.json").read_bytes()
     fake_captioner.text = "Two people talk."
-    fake_captioner.calls.clear()
+    fake_captioner.calls.clear(); fake_captioner.prompts.clear()
 
     r = ex.run_caption2(cfg, con)
 
@@ -290,6 +290,7 @@ def test_variant_text_composed_nosum():
 def test_caption_visual_uses_the_visual_prompt(library, fake_captioner):
     cfg, con = library
     fake_captioner.text = "A man waves. The transcript is short."
+    fake_captioner.prompts.clear()
     r = ex.run_caption_visual(cfg, con)
     assert (r.done, r.failed, r.clips) == (2, 0, 2)
     prompt, tokens = fake_captioner.prompts[0]

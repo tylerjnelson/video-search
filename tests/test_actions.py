@@ -193,12 +193,12 @@ def test_stage_is_registered_after_subjects_and_after_its_inputs():
     stages = default_stages()
     names = [s.name for s in stages]
     by = {s.name: s for s in stages}
-    assert names.index("subjects") + 1 == names.index("actions") == names.index("embed") - 3
+    assert names.index("subjects") + 1 == names.index("actions") == names.index("embed") - 2
     for dep in ("transcribe", "segment", "audio"):
         assert names.index(dep) < names.index("actions")
     assert by["actions"].backfillable and by["actions"].version == "1"
     assert set(by["actions"].needs) == {"transcribe", "segment", "audio"}
-    assert by["actions"].model_group == by["caption"].model_group == by["subjects"].model_group is not None
+    assert by["actions"].model_group == by["subjects"].model_group == "captioner"
     assert "actions" not in (by["embed"].needs or ())            # not part of the embedding text
 
 

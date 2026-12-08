@@ -894,7 +894,7 @@ def build_parser() -> argparse.ArgumentParser:
     trn.set_defaults(func=cmd_translate)
 
     upg = sub.add_parser("upgrade", help="bring library files up to date: run the out-of-date "
-                                         "translate, audio, caption, subjects, actions, characters, names and embed stages, in that order")
+                                         "translate, audio, caption, names, subjects, actions, characters and embed stages, in that order")
     upg.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     upg.add_argument("-v", "--verbose", action="store_true", help="debug output")

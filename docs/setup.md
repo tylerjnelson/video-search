@@ -14,7 +14,7 @@
 
 The command-line option `-c CONFIG` (before the subcommand) selects another config file; otherwise `$VIDEOSEARCH_CONFIG`, then `./config.toml` is used.
 
-Models download on first use: about 10 GB in total (embedding model, captioner, speech model and the sound tagger), plus about 18 GB for the two names models (the tagger and the larger vision-language model, which is downloaded in full and quantised to 4-bit on load), plus about 3 GB for the larger Whisper model, which is fetched only when a batch contains non-English speech. OCR models are small ONNX files fetched when first needed; per-script models (Cyrillic, Arabic, Korean, ...) download only when a video needs them.
+Models download on first use: about 10 GB in total (embedding model, small captioner, speech model and the sound tagger), plus about 18 GB for the tagger and the larger vision-language model (which writes the captions and the names; it is downloaded in full and quantised to 4-bit on load), plus about 3 GB for the larger Whisper model, which is fetched only when a batch contains non-English speech. OCR models are small ONNX files fetched when first needed; per-script models (Cyrillic, Arabic, Korean, ...) download only when a video needs them.
 
 ## Start the service from Windows (optional)
 

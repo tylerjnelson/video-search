@@ -100,10 +100,10 @@ def test_migration_adds_subjects_and_rebuilds_the_keyword_indexes(tmp_path):
 def test_stage_is_registered_after_caption_and_backfillable():
     stages = default_stages()
     names = [s.name for s in stages]
-    assert names.index("caption") + 1 == names.index("subjects") < names.index("embed")
+    assert names.index("caption") < names.index("subjects") < names.index("embed")
     by = {s.name: s for s in stages}
     assert by["subjects"].backfillable and by["subjects"].needs == ("segment",)
-    assert by["subjects"].model_group == by["caption"].model_group is not None
+    assert by["subjects"].model_group == by["actions"].model_group == "captioner"
 
 
 @needs_ffmpeg
