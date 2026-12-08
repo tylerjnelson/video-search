@@ -1,10 +1,13 @@
 # video-search
 
-A local video semantic search and embedding project. Videos are split into clips, and each clip's frames, a generated visual caption, speech transcript (with an English translation of non-English speech), on-screen text and short audio notes are embedded together into one vector. Natural-language queries return ranked videos with the matching time range. Everything runs on one machine: no cloud APIs and no language model at query time. A small web page (served locally, used from the Windows browser) handles search, ingest and library maintenance.
+A local video semantic search and embedding project. Videos are split into clips, and each clip's frames, a generated visual caption, speech transcript (with an English translation of non-English speech), on-screen text and short audio notes are embedded together into one vector. Natural-language queries return ranked videos with the matching time range. Everything runs on one machine: no cloud APIs and no language model at query time. Further signals help rank the results: each clip's main subjects, short who-does-what phrases, and recognised names (characters, well-known people, games, shows, brands, logos). You can also attach your own tags and notes to a video, or confirm a result as the one you wanted. A small web page (served locally, used from the Windows browser) handles search, ingest and library maintenance.
 
 Features:
 - Search by describing what happens in a video; put an exact phrase in quotes to also match words (names, handles, quoted lines).
-- Speech-to-text with language detection, English translation of non-English speech, OCR in many scripts, visual captions, main-subject lists (so a query like "cat" finds every clip with a cat), sound tags and speech-rate notes.
+- Speech-to-text with language detection, English translation of non-English speech, OCR in many scripts, visual captions, main-subject lists, sound tags and speech-rate notes.
+- Who-does-what phrases per clip ("dog running", "cat singing along to music") and recognised names: an image tagger for drawn characters and a vision-language model for characters, people, games, shows, brands and logos.
+- Your own tags and free-text notes on any video (found by meaning as well as words), and a check to confirm "this is the video I wanted" for a search.
+- An evaluation command that measures search quality on your own labelled queries.
 - Resumable batch ingest with a file limit or a stop time; an upgrade command that redoes only the stages that changed.
 - Exact-duplicate and possible-duplicate (re-encoded or resized copy) detection.
 - Rescan that follows files you move or rename in Explorer.
@@ -73,7 +76,19 @@ Type a description of what happens in the video, for example "a person riding a 
 - **Quote exact words.** A `"quoted phrase"` also searches the transcript, on-screen text, caption and file name, which suits names, handles and quoted lines.
 - **Weak matches are hidden** by a relevance cutoff; when nothing passes, the page says "No good matches". "Show weaker matches" turns the cutoff off.
 - The language filter keeps videos whose speech or on-screen text language matches.
-- Each result has Open (default player), Open at m:ss (VLC), Show in Explorer and Copy path. Hover a thumbnail for a muted preview from the matched time; click it for sound and controls.
+- Each result has Open (default player), Open at m:ss (VLC), Show in Explorer, Copy path and ✎ Add text. Hover a thumbnail for a muted preview from the matched time; click it for sound (at 40% volume) and controls.
+- **Score and "found by".** Each card shows a score from 0 to 100, relative to the top result (hover it for each signal's share), and a line naming what found the video: picture match, words, subject, action, name, your tags, your notes or your confirmation.
+- **Chips** under the caption show the clip's main subjects, its actions, its recognised names and your tags.
+
+#### Teach search about a video
+When a search misses a video, or you know something no model can see (a song title, a nickname, where it came from):
+- **✎ Add text** on a result card (or a Manage tab card) opens an editor with **Tags** (comma-separated phrases) and **Notes** (free text, up to 1000 characters, in your own words). Save or Ctrl+Enter stores them and the card updates at once.
+  - A tag matches when all its words appear in the query ("cat singing song title" finds a video tagged "song title"); one shared word of a longer tag is a weaker match.
+  - Notes are matched by meaning and by words: a search worded differently from the note still finds it. A single shared word ("cat") is not enough, so one-word searches do not pull up every noted video.
+  - Command line: `videosearch tags <video id or file name> [--set "a, b"] [--add x] [--remove x]` and `videosearch notes <video id or file name> [--set "text" | --clear]` (no option prints them).
+- **✓ Confirm a result** ("this is the video I wanted"): remembers the current search for that video. The same search, or a close paraphrase, then puts that video first, showing the clip you confirmed; click again to undo. Hover the button to see the saved searches. Command line: `videosearch confirmed <video id or file name> [--remove "query"]`.
+
+Tags, notes and confirmations are kept with the video's data and survive re-ingest and a database rebuild.
 
 On the command line: `videosearch search "query" [-n 20] [--lang xx] [--all] [--cpu] [--json]`.
 
@@ -87,18 +102,15 @@ On the command line: `videosearch search "query" [-n 20] [--lang xx] [--all] [--
 ### 5. Maintenance commands
 Each is also a button on the Ingest tab.
 - **Rescan** after moving, renaming or deleting library files in Explorer: `videosearch rescan [-v]`. It matches files by content, updates the database, marks files it cannot find as missing (hidden but kept, restored if you put the file back) and lists library files nothing points to. It never moves, renames or deletes a video. It does not ingest; move unindexed files to the inbox.
-- **Manual tags** for things no model can see or hear (a song title, a nickname, an inside joke): type them onto a video once and search finds it. On a result card (or a Manage tab card) click "✎ Add text" (or "✎ Edit text"), type comma-separated phrases under Tags and save. From the command line: `videosearch tags <video id or file name> [--set "a, b"] [--add x] [--remove x]` prints the tags. A tag matches when its words appear in your query ("cat singing song title" finds a video tagged "song title"), and a query word equal to one word of a longer tag is a weaker match. Tags are kept with the video's data and survive re-ingest.
-- **Your own text for a video:** on a result card (or a Manage tab card) click "✎ Add text" to write tags and free-text notes ("describe the video in your own words: who, what, the song, where it is from"). Save (or Ctrl+Enter) stores them; search then finds the video by the meaning and the words of your notes. From the command line: `videosearch notes <video id or file name> [--set "text" | --clear]`. Notes are kept with the video's data and survive re-ingest.
-- **Confirm a result** ("this is the video I wanted"): click the check button on a result card to remember the current search for that video. The same search, or a close paraphrase of it, then puts that video first, showing the clip you confirmed; click again to undo. Hover the button to see the saved searches. From the command line: `videosearch confirmed <video id or file name> [--remove "query"]`. Confirmations are kept with the video's data and survive a database rebuild.
 - **Forget lost videos:** `videosearch forget-missing [--yes]`.
 - **Upgrade** after the pipeline changed (a newer version of this project): `videosearch upgrade [--limit N] [--until HH:MM] [-v]` redoes only the out-of-date stages (translate, audio, caption, subjects, actions, characters, names, embed) on library files. `videosearch status` shows how many files are out of date. Single stages: `videosearch translate`, `audio`, `caption`, `subjects`, `actions`, `names` and `embed` (each with `[--limit N] [--until HH:MM] [-v]`).
 - **Actions** ("dog running", "woman singing"): the `actions` stage asks the captioner for short who-does-what phrases and whether anyone sings or talks, and search matches them by verb (sing, sings, sang) and subject. Add them to an existing library with `videosearch actions [--limit N] [--until HH:MM] [-v]` (or `upgrade`); result cards show them as small chips.
-- **Names** (specific characters, well-known people, games, shows, brands, logos): two stages find them. `characters` runs an image tagger (about 1 GB of VRAM) and keeps confident character tags; `names` asks a 4-bit vision-language model (about 7 GB of VRAM) to name what it is sure of. Search matches the words of a name in any order ("quux zorblat" finds "zorblat quux"). Add them to an existing library with `videosearch names [--limit N] [--until HH:MM] [-v]` (or `upgrade`); result cards show them as chips.
+- **Names** (specific characters, well-known people, games, shows, brands, logos): two stages find them. `characters` runs an image tagger (about 1 GB of VRAM) and keeps confident character tags; search uses them only on clips whose caption describes drawn, animated or game footage, since the tagger can mistake a real person in a similar outfit for a character. `names` asks a 4-bit vision-language model (about 7 GB of VRAM) to name what it is sure of. Search matches the words of a name in any order ("quux zorblat" finds "zorblat quux"). Add them to an existing library with `videosearch names [--limit N] [--until HH:MM] [-v]` (or `upgrade`); result cards show them as chips.
 - **Possible duplicates:** `videosearch neardup [--all] [-v]`. It runs by itself after an ingest or upgrade that embedded something; `--all` compares every video again.
 - **Regroup:** `videosearch regroup [--dry-run] [-v]` sorts library videos into one level of subfolders by their main subject ("cat", "minecraft"; near-duplicates stay together), so "Show in Explorer" lands in a small folder. It is fully automatic and also runs after an ingest, an upgrade and a rescan that found moved files. A video you move into a group folder yourself stays there; moving it back to `_unsorted` or the library folder hands it back to the program. Set `[groups] enabled = false` to turn it off.
 
 ### 6. Evaluate search quality
-`videosearch eval QUERIES.txt [--variants NAME ...] [--json PATH] [--cpu]` runs a file of queries with known answers and prints Recall@1/5/10 and MRR overall and per query type. Each line is `query | expected file-name part`; see `eval/queries.example.txt` for the format. Keep your own file in `local/` (git-ignored).
+`videosearch eval QUERIES.txt [--variants NAME ...] [--json PATH] [--cpu]` runs a file of queries with known answers and prints Recall@1/5/10 and MRR overall and per query type. Each line is `query | expected file-name part`; see `eval/queries.example.txt` for the format. Keep your own file in `local/` (git-ignored). Write descriptive queries from what you see in the videos rather than from their captions, include the names, text and phrases you really search for, and re-run the file after any change to the search or the pipeline: an added signal can lower accuracy on ordinary searches while it fixes others.
 
 ## More
 - [`spec/architecture.md`](spec/architecture.md): how the pipeline, index, search, service and page work.

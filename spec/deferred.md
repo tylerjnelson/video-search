@@ -11,6 +11,9 @@ All of these values were chosen on a small test library (a few dozen clips). The
 | `[search] min_similarity` | 0.30 | Cosine floor for results without a strong keyword hit. Good matches scored about 0.4 to 0.5 on the small set. Needs a library big enough that wrong videos actually compete. |
 | `[search] similarity_margin` | 0.12 | Maximum distance below the best cosine of the query. Same check. |
 | `notes.MIN_SIM` | 0.62 | Cosine for a notes meaning hit, calibrated on a few sample notes. Check against real notes once there are some: paraphrases that miss, or one-word searches that pull in every note mentioning the word. |
+| `search.DEFAULT_WEIGHTS` subject / action / names | 0.2 / 0.1 / 0.4 | Tie-breaker weights chosen on a labelled set of about 40 queries (architecture section 12). Descriptive Recall@1 is still a few points under vector plus keyword alone (74% against 78%); re-check when the set grows, and try matching only strong action and full name hits instead of every weak one. |
+| `names.CHARACTER_MIN`, `names.looks_drawn` | 0.85, caption words | The tagger's cutoff and its drawn-footage gate. On about 155 videos every kept hit on drawn footage was right and the gate removed the two hits on real people; a clip whose caption fails to say "anime", "animated", "cartoon", "game" or "character" loses its tagger names. |
+| `notes.MIN_WORD_HITS` | 2 | Shared words a note needs for a word hit; single-word searches count only by meaning. |
 | `[search] keyword_weight` | 0.5 | RRF weight of the keyword retriever. Weight 1.0 gave identical results on the small set, so it was never separated from 0.5. |
 | `[duplicates] near_threshold` | 0.90 | Measured on a scratch library of a few dozen videos plus generated copies. Synthetic test patterns scored as low as 0.72 against their own copies, so heavily edited, uniform content may be missed; natural footage was cleanly separated (0.955 and up against 0.46 and below). Re-check on real data. |
 | `[duplicates] near_min_duration_ratio` | 0.5 | Only a guard against short-against-long pairs; not tuned. |
@@ -26,7 +29,7 @@ Other numbers that are estimates until a real batch runs:
 
 ## 2. Evaluation work not done
 
-The current eval set is 23 descriptive queries over a library of about 20 videos (29 clips). One query is worth about 4 points of Recall@1, so every result so far is a signal, not a decision.
+The first eval set was 23 descriptive queries over a library of about 20 videos (29 clips). A second, git-ignored set of about 40 queries (descriptive, name and on-screen text) on a real library of about 155 videos now exists (architecture section 12); one query is still worth about 2.5 points of Recall@1, so results are signals, not decisions. Spoken and non-English queries are still missing.
 
 - **Bigger, more varied eval set.** The original target is at least 30 queries split across visual, spoken, on-screen text, exact string and non-English content, with known correct answers. Only the descriptive type exists. The harness (`videosearch eval`) already supports the other types; what is missing is the queries and a library large enough for them to mean something.
 - **Per-type recall targets.** The exit criterion "per-type recall is acceptable" has no target yet; it was to be set after a baseline on the larger set. The chosen configuration is stored in `meta` (embedding model, revision, settings, instructions), but no accepted-quality figure is recorded.
@@ -70,6 +73,9 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - **Language detection on short or musical audio** is unreliable. Low-confidence results are stored as "unknown" and the transcript is discarded.
 - **OCR on stylised captions** (heavy fonts, outlines, emoji) can be poor; the embedding model also reads text from frames, which softens this.
 - **Captioner reliability.** The small captioning model can mix up roles or invent action details; the caption is only one of several signals in the embedding text.
+- **Action phrases.** The derived "singing along to music" note follows a yes from the mouth question, which also fires on clips where someone plays an instrument or only moves their lips; common verbs (moving, looking) match many clips, which is why the action weight is low.
+- **Names coverage.** The names model knows popular games, shows, brands and some well-known people, but misses many real people and anything niche or recent, and sometimes pads a reply with related titles. The tagger covers drawn characters only. Names specific to a library need a tag or a note (or the learning-from-examples work in section 6).
+- **First search after saving a note** embeds the note's pieces on the spot, so it can be slower.
 - **Library folder edits during a run.** Ingest touches only the inbox. A library change made while a job runs is picked up by the next rescan.
 - **No live folder watching.** Windows changes under `/mnt/c` are not seen by inotify, so the inbox is scanned only when a run starts.
 - **Shot detection quality.** PySceneDetect's adaptive detector is used as is; a stronger detector (TransNetV2) was kept as a fallback in case cuts turn out poor on real content.
