@@ -26,7 +26,8 @@ takes part according to `keyword_mode`: "quoted" (default: only when the query c
              matched query words. Only full matches are exempt from the relevance cutoff.
   * tag:     always on: the manual tags of a video (`tags.py`). A tag matches when its words occur
              as a whole-word sequence in the query (a one-word tag equals a query word), or,
-             weaker, when a query word equals one word of a multi-word tag. Videos rank by full
+             weaker, when a query word equals one word of a multi-word tag and that word is rare
+             in the library (`_common_words`; "man" never is). Videos rank by full
              matches first, then by the number of query words matched. Every clip of a matching
              video gets the video's rank (the other retrievers pick its best clip).
   * notes:   always on: the free-text notes of a video (`notes.py`). A note matches by meaning
@@ -122,6 +123,8 @@ SUBJECT_CANDIDATES = 2000 # subject hits kept (every clip with the subject shoul
 ACTION_CANDIDATES = 2000  # action hits kept
 NAMES_CANDIDATES = 2000   # names hits kept
 TAG_CANDIDATES = 2000     # clips of tag-matching videos kept
+RARE_MAX_SHARE = 0.03   # a word in at most this share of clips is rare (partial tag matches)
+RARE_MIN_CLIPS = 2      # ... or in at most this many clips, for small libraries
 RECENT_QUERIES = 32       # query vectors kept for confirming a result without a model call
 
 
@@ -578,8 +581,13 @@ class Searcher:
             sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
             args += [lang.lower()] * 2
         hits: list[tuple[int, int, int]] = []     # (not full, -query words matched, video id)
-        for vid, stored in con.execute(sql, args).fetchall():
-            full, covered = tagmod.match_tags(tagmod.split_tags(stored), qwords, STOPWORDS)
+        rows = con.execute(sql, args).fetchall()
+        # A partial match counts only on a word that is rare in the library: with "man" in a
+        # query, a tag such as "my man" would otherwise put its video first for every search
+        # about a man.
+        ignore = STOPWORDS | Searcher._common_words(con, qwords) if rows else STOPWORDS
+        for vid, stored in rows:
+            full, covered = tagmod.match_tags(tagmod.split_tags(stored), qwords, ignore)
             if covered:
                 hits.append((0 if full else 1, -len(covered), vid))
         hits.sort()
@@ -590,6 +598,25 @@ class Searcher:
             if len(ranks) >= TAG_CANDIDATES:
                 break
         return ranks
+
+    @staticmethod
+    def _common_words(con: sqlite3.Connection, qwords: list[str]) -> frozenset[str]:
+        """The query words found in more than `RARE_MAX_SHARE` of all clips (and in more than
+        `RARE_MIN_CLIPS`), counted in the word index over transcript, on-screen text, caption,
+        subjects and file name."""
+        total = con.execute("SELECT count(*) FROM clips").fetchone()[0]
+        limit = max(RARE_MIN_CLIPS, RARE_MAX_SHARE * total)
+        common = set()
+        for w in set(qwords) - STOPWORDS:
+            term = '"' + w.replace('"', '""') + '"'
+            try:
+                n = con.execute("SELECT count(*) FROM clips_fts WHERE clips_fts MATCH ?",
+                                (term,)).fetchone()[0]
+            except sqlite3.OperationalError:
+                continue
+            if n > limit:
+                common.add(w)
+        return frozenset(common)
 
     def note_similarities(self, query: str, video_id: int) -> list[tuple[str, float]]:
         """(piece text, cosine with the query) for each piece of a video's notes: the numbers

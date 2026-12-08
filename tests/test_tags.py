@@ -197,6 +197,22 @@ def test_full_matches_rank_ahead_of_partial_and_by_coverage(con):
     assert [r.clip_id for r in only if r.ranks["tag"]][0] == full2
 
 
+def test_a_common_word_makes_no_partial_tag_match(con):
+    _, (t,) = tagged(con, "t.mp4", "my flarn")
+    # "flarn" appears in no clip's text; "quux" in every clip's transcript
+    others = [add_clip(con, add_video(con, f"o{i}.mp4"), 0, vec_text="y1", transcript=f"quux talk {i}")
+              for i in range(60)]
+    con.execute("UPDATE videos SET tags='my quux' WHERE id=(SELECT video_id FROM clips WHERE id=?)", (others[0],))
+    s = Searcher(con, keyword_mode="never")
+    ranked = {r.clip_id: r.ranks["tag"] for r in s.search("a quux on a sofa", all_matches=True)}
+    assert ranked.get(others[0]) is None                    # "quux" is in more than 3% of clips: no hit
+    ranked = {r.clip_id: r.ranks["tag"] for r in s.search("a flarn on a sofa", all_matches=True)}
+    assert ranked.get(t) == 1                               # "flarn" is rare: the partial hit counts
+    ranked = {r.clip_id: r.ranks["tag"] for r in s.search("my quux", all_matches=True)}
+    assert ranked.get(others[0]) == 1                       # a full match needs no rare word
+    assert Searcher._common_words(con, ["quux", "flarn", "the"]) == {"quux"}
+
+
 def test_untagged_hidden_and_filtered_videos_are_not_matched(con):
     tagged(con, "dup.mp4", "zorblat", status="pending")
     tagged(con, "de.mp4", "zorblat", speech="de")
