@@ -10,6 +10,7 @@ All of these values were chosen on a small test library (a few dozen clips). The
 |---|---|---|
 | `[search] min_similarity` | 0.30 | Cosine floor for results without a strong keyword hit. Good matches scored about 0.4 to 0.5 on the small set. Needs a library big enough that wrong videos actually compete. |
 | `[search] similarity_margin` | 0.12 | Maximum distance below the best cosine of the query. Same check. |
+| `notes.MIN_SIM` | 0.62 | Cosine for a notes meaning hit, calibrated on a few sample notes. Check against real notes once there are some: paraphrases that miss, or one-word searches that pull in every note mentioning the word. |
 | `[search] keyword_weight` | 0.5 | RRF weight of the keyword retriever. Weight 1.0 gave identical results on the small set, so it was never separated from 0.5. |
 | `[duplicates] near_threshold` | 0.90 | Measured on a scratch library of a few dozen videos plus generated copies. Synthetic test patterns scored as low as 0.72 against their own copies, so heavily edited, uniform content may be missed; natural footage was cleanly separated (0.955 and up against 0.46 and below). Re-check on real data. |
 | `[duplicates] near_min_duration_ratio` | 0.5 | Only a guard against short-against-long pairs; not tuned. |

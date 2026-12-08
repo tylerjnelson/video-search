@@ -182,7 +182,7 @@ def test_migration_adds_names_and_characters_columns(tmp_path):
     raw.close()
 
     con = db.connect(path)
-    assert db.schema_version(con) == db.SCHEMA_VERSION == 11
+    assert db.schema_version(con) == db.SCHEMA_VERSION >= 11
     assert {"names", "characters"} <= {r[1] for r in con.execute("PRAGMA table_info(clips)")}
     assert tuple(con.execute("SELECT names, characters FROM clips").fetchone()) == (None, None)
     con.execute("UPDATE clips SET names='zorblat, quux quest', characters='flarn'")

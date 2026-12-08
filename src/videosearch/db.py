@@ -268,6 +268,20 @@ MIGRATIONS: list[str] = [
     ALTER TABLE clips ADD COLUMN names TEXT;
     ALTER TABLE clips ADD COLUMN characters TEXT;
     """,
+    # 11 -> 12: free-text notes per video (`videos.notes`, mirrored to the sidecar `notes.json`)
+    # and the pieces of a note that are embedded for the meaning match. `vec` is the piece's
+    # float32 query-embedder vector (embed.DIMS values), NULL until the searcher has embedded it.
+    """
+    ALTER TABLE videos ADD COLUMN notes TEXT;
+    CREATE TABLE note_pieces (
+        id       INTEGER PRIMARY KEY,
+        video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+        idx      INTEGER NOT NULL,
+        text     TEXT    NOT NULL,
+        vec      BLOB,
+        UNIQUE (video_id, idx)
+    );
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

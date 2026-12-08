@@ -217,6 +217,29 @@ def cmd_tags(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_notes(args: argparse.Namespace) -> int:
+    from . import notes as notemod
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        vid = _video_ref(con, args.video)
+        try:
+            if args.clear:
+                text = notemod.set_notes(con, cfg.folders.sidecars, vid, "")
+            elif args.set is not None:
+                text = notemod.set_notes(con, cfg.folders.sidecars, vid, args.set)
+            else:
+                text = notemod.get_notes(con, vid)
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
+    finally:
+        con.close()
+    print(text or "(no notes)")
+    return 0
+
+
 def cmd_confirmed(args: argparse.Namespace) -> int:
     from . import confirmed as confmod
 
@@ -808,6 +831,14 @@ def build_parser() -> argparse.ArgumentParser:
     tg.add_argument("--add", action="append", metavar="TAG", help="add a tag (repeatable)")
     tg.add_argument("--remove", action="append", metavar="TAG", help="remove a tag (repeatable)")
     tg.set_defaults(func=cmd_tags)
+
+    nt = sub.add_parser("notes", help="show or change a video's notes (free text search matches by "
+                                      "meaning and words)")
+    nt.add_argument("video", help="video id or file name")
+    ng = nt.add_mutually_exclusive_group()
+    ng.add_argument("--set", metavar="TEXT", help="replace the notes with this text")
+    ng.add_argument("--clear", action="store_true", help="remove the notes")
+    nt.set_defaults(func=cmd_notes)
 
     cf = sub.add_parser("confirmed", help="list a video's confirmed queries (searches saved with "
                                           "\"this is the video I wanted\"), or remove some")

@@ -39,7 +39,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import confirmed as confmod, groups, manage, neardup, tags as tagmod
+from . import confirmed as confmod, groups, manage, neardup, notes as notemod, tags as tagmod
 from .rescan import rescan
 from .search import RRF_K, Searcher
 from .winopen import Launcher, LaunchError, display_path
@@ -260,6 +260,11 @@ class TagsBody(BaseModel):
     tags: list[str] | str                       # a list, or one comma-separated string
 
 
+class NotesBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    notes: str
+
+
 class ConfirmBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str
@@ -465,6 +470,29 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             raise HTTPException(404, "unknown video")
         return {"video_id": video_id, "tags": tags}
 
+    # ---- manual notes
+
+    @app.get("/api/videos/{video_id}/notes")
+    def api_notes(video_id: int):
+        with connect() as con:
+            text = notemod.get_notes(con, video_id)
+        if text is None:
+            raise HTTPException(404, "unknown video")
+        return {"video_id": video_id, "notes": text}
+
+    @app.put("/api/videos/{video_id}/notes")
+    def api_set_notes(video_id: int, body: NotesBody):
+        """Replace the video's notes; answers with the normalised text. Search sees them at once
+        (the piece vectors are made by the next search)."""
+        try:
+            with connect() as con:
+                text = notemod.set_notes(con, cfg.folders.sidecars, video_id, body.notes)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        if text is None:
+            raise HTTPException(404, "unknown video")
+        return {"video_id": video_id, "notes": text}
+
     # ---- confirmed queries
 
     @app.get("/api/videos/{video_id}/confirmed")
@@ -600,7 +628,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     def video_card(con, video_id: int) -> dict:
         # A duplicate record carries no probe data: its original's (same content) stand in.
         v = con.execute(
-            "SELECT v.id, v.path, v.size, v.sha256, COALESCE(o.tags, v.tags) AS tags, "
+            "SELECT v.id, v.path, v.size, v.sha256, COALESCE(o.tags, v.tags) AS tags, COALESCE(o.notes, v.notes) AS notes, "
             "COALESCE(v.duration, o.duration) AS duration, "
             "COALESCE(v.width, o.width) AS width, COALESCE(v.height, o.height) AS height "
             "FROM videos v LEFT JOIN videos o ON o.id = v.duplicate_of WHERE v.id=?",
@@ -613,7 +641,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         return {"video_id": v["id"], "file_name": Path(v["path"]).name, "path": v["path"],
                 "windows_path": display_path(v["path"]),
                 "duration": v["duration"], "width": v["width"], "height": v["height"],
-                "size": v["size"], "tags": tagmod.split_tags(v["tags"]),
+                "size": v["size"], "tags": tagmod.split_tags(v["tags"]), "notes": v["notes"] or "",
                 "video_url": f"/api/video/{v['id']}?v={media_tag(v['sha256'])}",
                 "thumbnail": (f"/api/thumb/{clip['id']}?v={media_tag(v['sha256'])}"
                               if clip and clip["thumb_path"] else None)}

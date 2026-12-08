@@ -130,14 +130,17 @@
         });
       });
     } }, "Copy path"));
-    return h("div", null, h("div", { class: "actions" }, buttons), msg);
+    (o.extraButtons || []).forEach(function (b) { buttons.push(b); });
+    var box = h("div", null, h("div", { class: "actions" }, buttons), msg);
+    if (o.extraPanel) box.appendChild(o.extraPanel);
+    return box;
   }
 
   // ------------------------------------------------------------------ preview
 
   var PREVIEW_VOLUME = 0.4;
   var FACTOR_NAMES = { vector: "picture match", keyword: "words", subject: "subject",
-    tag: "your tag", confirmed: "you confirmed", action: "action", names: "name" };
+    tag: "your tag", notes: "your notes", confirmed: "you confirmed", action: "action", names: "name" };
   var activePreview = null;   // only one preview plays at a time
 
   function makePreview(r, startAt) {
@@ -230,55 +233,107 @@
     return { el: box, seek: api_.seek };
   }
 
-  // ------------------------------------------------------------------ manual tags
+  // ------------------------------------------------------------------ manual tags and notes
 
-  /* The user's tags of one video: chips plus a small edit button. The button swaps the chips for a
-     text field (comma-separated); Enter saves through the API, Escape cancels. The saved,
-     normalised list comes back from the server and is shown without re-running anything. */
-  function makeTagEditor(videoId, initial) {
-    var tags = (initial || []).slice();
-    var box = h("p", { class: "manual-tags" });
+  var NOTES_MAX = 1000;
+  var NOTES_SHOWN = 200;
+
+  /* The user's own text for one video: tag chips and a notes line (`view`), a button for the
+     action row (`button`, "Add text" or "Edit text") and an inline editor panel (`panel`) that
+     the button opens. Save sends the tags and the notes through the API (two PUTs); the saved,
+     normalised values come back and the card is updated without re-running the search.
+     Ctrl+Enter saves, Escape cancels. */
+  function makeTextEditor(videoId, initialTags, initialNotes) {
+    var tags = (initialTags || []).slice();
+    var notes = initialNotes || "";
+    var view = h("div", { class: "own-text" });
+    var panel = h("div", { class: "text-editor" });
+    var button = h("button", { type: "button", class: "text-edit-btn",
+      title: "Write your own tags and notes for this video; search uses them",
+      onclick: function () { if (panel.hidden) openPanel(); else closePanel(); } });
+    panel.hidden = true;
 
     function show() {
-      clear(box);
-      tags.forEach(function (t) { box.appendChild(h("span", { class: "manual-tag", title: "Tag you added" }, t)); });
-      box.appendChild(h("button", { type: "button", class: "link tag-edit",
-        title: "Edit the tags search uses for this video",
-        onclick: edit }, tags.length ? "edit tags" : "+ tag"));
+      clear(view);
+      if (tags.length) {
+        var chips = h("p", { class: "manual-tags" });
+        tags.forEach(function (t) { chips.appendChild(h("span", { class: "manual-tag", title: "Tag you added" }, t)); });
+        view.appendChild(chips);
+      }
+      if (notes) {
+        var cut = notes.length > NOTES_SHOWN ? notes.slice(0, NOTES_SHOWN).replace(/\s+\S*$/, "") + "\u2026" : notes;
+        view.appendChild(h("p", { class: "manual-notes muted small", title: notes }, "Your notes: " + cut));
+      }
+      button.textContent = (tags.length || notes) ? "\u270E Edit text" : "\u270E Add text";
     }
 
-    function edit() {
-      clear(box);
+    function closePanel() {
+      panel.hidden = true;
+      clear(panel);
+      button.focus();
+    }
+
+    function openPanel() {
+      clear(panel);
+      panel.hidden = false;
       var msg = h("span", { class: "msg", role: "status" });
-      var input = h("input", { type: "text", class: "tag-input", value: tags.join(", "),
-        placeholder: "tags, comma-separated", "aria-label": "Tags (comma-separated)", maxlength: "1000" });
+      var tagInput = h("input", { type: "text", class: "tag-input", value: tags.join(", "),
+        placeholder: "tags, comma-separated: a song title, a nickname", "aria-label": "Tags (comma-separated)",
+        maxlength: "1000" });
+      var noteInput = h("textarea", { class: "notes-input", rows: "4", maxlength: String(NOTES_MAX),
+        placeholder: "Describe the video in your own words: who, what, the song, where it is from...",
+        "aria-label": "Notes" });
+      noteInput.value = notes;
+      var count = h("span", { class: "muted small notes-count" });
+      function updateCount() { count.textContent = noteInput.value.length + " / " + NOTES_MAX; }
+      noteInput.addEventListener("input", updateCount);
+      updateCount();
       var saving = false;
-      input.addEventListener("keydown", function (ev) {
-        if (ev.key === "Escape") { ev.preventDefault(); show(); return; }
-        if (ev.key !== "Enter" || saving) return;
-        ev.preventDefault();
+      var saveBtn = h("button", { type: "button", class: "primary" }, "Save");
+      var cancelBtn = h("button", { type: "button" }, "Cancel");
+
+      function save() {
+        if (saving) return;
         saving = true;
-        input.disabled = true;
-        api("/api/videos/" + videoId + "/tags", { method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tags: input.value }) }).then(function (d) {
+        [tagInput, noteInput, saveBtn, cancelBtn].forEach(function (e) { e.disabled = true; });
+        setMsg(msg, "Saving\u2026");
+        var put = function (what, body) {
+          return api("/api/videos/" + videoId + "/" + what, { method: "PUT",
+            headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        };
+        put("tags", { tags: tagInput.value }).then(function (d) {
           tags = d.tags || [];
+          return put("notes", { notes: noteInput.value });
+        }).then(function (d) {
+          notes = d.notes || "";
           show();
+          closePanel();
         }, function (e) {
           saving = false;
-          input.disabled = false;
+          [tagInput, noteInput, saveBtn, cancelBtn].forEach(function (x) { x.disabled = false; });
+          show();   // tags may have been saved before the notes failed
           setMsg(msg, "Could not save: " + e.message, "err");
-          input.focus();
         });
-      });
-      box.appendChild(input);
-      box.appendChild(msg);
-      input.focus();
-      input.select();
+      }
+      function onKey(ev) {
+        if (ev.key === "Escape") { ev.preventDefault(); if (!saving) closePanel(); }
+        else if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); save(); }
+        else if (ev.key === "Enter" && ev.target === tagInput) { ev.preventDefault(); save(); }
+      }
+      tagInput.addEventListener("keydown", onKey);
+      noteInput.addEventListener("keydown", onKey);
+      saveBtn.addEventListener("click", save);
+      cancelBtn.addEventListener("click", function () { if (!saving) closePanel(); });
+
+      panel.appendChild(h("label", { class: "field" }, h("span", { class: "small" }, "Tags"), tagInput));
+      panel.appendChild(h("label", { class: "field" }, h("span", { class: "small" }, "Notes"), noteInput, count));
+      panel.appendChild(h("div", { class: "text-editor-actions" }, saveBtn, cancelBtn,
+        h("span", { class: "muted small" }, "Ctrl+Enter saves, Esc cancels"), msg));
+      tagInput.focus();
     }
 
     show();
-    return box;
+    return { view: view, button: button, panel: panel };
   }
 
   // ------------------------------------------------------------------ confirmed queries
@@ -425,7 +480,8 @@
       });
       body.appendChild(named);
     }
-    body.appendChild(makeTagEditor(r.video_id, r.tags));
+    var own = makeTextEditor(r.video_id, r.tags, r.notes);
+    body.appendChild(own.view);
 
     var more = r.more_matches || [];
     if (r.more_total > 0 || more.length) {
@@ -448,7 +504,8 @@
       body.appendChild(h("details", { class: "more" }, h("summary", null, summary), list));
     }
 
-    body.appendChild(makeActions({ videoId: r.video_id, clipId: r.clip_id, start: r.start }));
+    body.appendChild(makeActions({ videoId: r.video_id, clipId: r.clip_id, start: r.start,
+      extraButtons: [own.button], extraPanel: own.panel }));
     return h("article", { class: "result" }, preview.el, body);
   }
 
@@ -588,15 +645,20 @@
       title.appendChild(document.createTextNode(" "));
       title.appendChild(h("span", { class: "badge" + (b.cls ? " " + b.cls : "") }, b.text));
     });
-    var actions = o.actions;
-    if (!actions) {
-      actions = gone
-        ? h("p", { class: "muted small" }, "File not found. Run Rescan library after moving or restoring it.")
-        : makeActions({ videoId: v.video_id });
+    var own = makeTextEditor(v.video_id, v.tags, v.notes);
+    var actions = o.actions, editRow = null;
+    if (!actions && !gone) {
+      actions = makeActions({ videoId: v.video_id, extraButtons: [own.button], extraPanel: own.panel });
+    } else {
+      // No file actions here (a missing file, or custom buttons): the edit button gets its own row.
+      if (!actions) {
+        actions = h("p", { class: "muted small" }, "File not found. Run Rescan library after moving or restoring it.");
+      }
+      editRow = h("div", null, h("div", { class: "actions" }, own.button), own.panel);
     }
     return h("div", { class: "dupitem nearitem filecard" }, media, title,
       h("div", { class: "muted small" }, videoInfo(v)),
-      h("div", { class: "pathline" }, v.windows_path || v.path), makeTagEditor(v.video_id, v.tags),
+      h("div", { class: "pathline" }, v.windows_path || v.path), own.view, editRow,
       o.note, actions);
   }
 

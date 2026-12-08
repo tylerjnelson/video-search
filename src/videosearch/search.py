@@ -29,6 +29,13 @@ takes part according to `keyword_mode`: "quoted" (default: only when the query c
              weaker, when a query word equals one word of a multi-word tag. Videos rank by full
              matches first, then by the number of query words matched. Every clip of a matching
              video gets the video's rank (the other retrievers pick its best clip).
+  * notes:   always on: the free-text notes of a video (`notes.py`). A note matches by meaning
+             (the best cosine of the query vector with the vectors of the note's pieces is at
+             least `notes.MIN_SIM`; missing piece vectors are embedded and saved here) and by
+             words: fully when every non-stop word of the query is a whole word of the note,
+             partially when at least half are. Full word hits and meaning hits rank first, by
+             (full word, cosine), then partial ones; one rank per video, given to all its clips.
+             Meaning hits and full word hits are exempt from the relevance cutoff.
   * keyword: FTS5 BM25 over `clips_fts` (unicode61) and, for tokens of 3+ characters,
              `clips_fts_tri` (trigram, which is what finds CJK substrings). A clip's
              keyword rank is the better of its two ranks, so a word-and-substring hit is
@@ -62,10 +69,12 @@ with `DEFAULT_WEIGHTS["names"]`.
 A tag hit needs no coverage gate either and is fused with weight `DEFAULT_WEIGHTS["tag"]`, high
 enough that a tagged video beats a plain vector hit.
 
+A notes hit is fused with weight `DEFAULT_WEIGHTS["notes"]`, like a tag hit.
+
 A confirmed hit is fused with weight `DEFAULT_WEIGHTS["confirmed"]`, high enough that a confirmed
 video comes first for the same or a similar query.
 
-Relevance cutoff: a clip without a (gated) keyword hit, a strong action hit, a full names hit, a tag hit or a confirmed hit is dropped when its raw cosine is
+Relevance cutoff: a clip without a (gated) keyword hit, a strong action hit, a full names hit, a tag hit, a strong notes hit or a confirmed hit is dropped when its raw cosine is
 below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
 Both values are provisional (see spec/deferred.md). `all_matches=True` switches the cutoff off.
 
@@ -87,7 +96,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import (actions as actmod, confirmed as confmod, db, embed, names as namesmod, neardup,
+from . import (actions as actmod, confirmed as confmod, db, embed, names as namesmod, neardup, notes as notemod,
                subjects as subj, tags as tagmod)
 from .config import KEYWORD_MODES
 
@@ -104,7 +113,7 @@ CHUNK = 8192              # rows converted to float32 at a time (numpy float16 m
 # with the vector they promoted every clip sharing a common word ("cat", "man holding") above the
 # best visual match (measured on a labelled query set of a real library).
 DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.2, "action": 0.1,
-                   "names": 0.4, "tag": 1.5, "confirmed": 2.0}
+                   "names": 0.4, "tag": 1.5, "notes": 1.5, "confirmed": 2.0}
 MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
 SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
@@ -195,7 +204,7 @@ class ClipHit:
     start: float
     end: float
     score: float
-    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject, action, names, tag, confirmed (1-based)
+    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject, action, names, tag, notes, confirmed (1-based)
     similarity: float | None = None  # raw cosine of the query and this clip
 
 
@@ -224,6 +233,7 @@ class VideoResult:
     actions: list[str] = field(default_factory=list)    # action phrases of the best clip
     names: list[str] = field(default_factory=list)      # named things of the best clip (model's names, then tagger's characters)
     tags: list[str] = field(default_factory=list)       # the user's manual tags of the video
+    notes: str = ""               # the user's free-text notes of the video
     confirmed: bool = False       # the video is confirmed for exactly this query (normal form)
     confirmed_queries: list[str] = field(default_factory=list)   # all queries confirmed for it
     possible_duplicates: list[dict] = field(default_factory=list)  # [{video_id, path, score, pair_id}]
@@ -286,7 +296,7 @@ class Searcher:
         self.last_used: float | None = None   # time.time() of the last search
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
         # Hooks for the evaluation harness (see eval.py); the service leaves them alone.
-        self.retrievers = frozenset({"vector", "keyword", "subject", "action", "names", "tag", "confirmed"})   # which retrievers take part
+        self.retrievers = frozenset({"vector", "keyword", "subject", "action", "names", "tag", "notes", "confirmed"})   # which retrievers take part
         self.matrix_override: np.ndarray | None = None       # replaces the clip vectors (rows as `_ids`)
         self.query_cache: dict[str, np.ndarray] | None = None  # memoises query vectors when a dict
         self._embedder = None
@@ -581,6 +591,71 @@ class Searcher:
                 break
         return ranks
 
+    def note_similarities(self, query: str, video_id: int) -> list[tuple[str, float]]:
+        """(piece text, cosine with the query) for each piece of a video's notes: the numbers
+        `notes.MIN_SIM` is calibrated against. Embeds and saves missing piece vectors."""
+        qvec = self.query_vector(query)
+        con, own = self._connect()
+        try:
+            return notemod.piece_similarities(con, video_id, qvec, self._query_vector, embed.DIMS)
+        finally:
+            if own:
+                con.close()
+
+    def _notes_ranking(self, con: sqlite3.Connection, query: str,
+                       lang: str | None) -> tuple[dict[int, int], set[int]]:
+        """(clip id -> rank, strong clip ids) for the clips of videos whose notes match the
+        query by meaning or words (see the module docstring). One rank per video, shared by
+        all its clips; the strong clips (meaning hit or full word hit) skip the relevance
+        cutoff."""
+        sql = ("SELECT v.id, v.notes FROM videos v WHERE v.notes IS NOT NULL AND v.notes != '' "
+               "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")
+        args: list = []
+        if lang:
+            sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
+            args += [lang.lower()] * 2
+        videos = con.execute(sql, args).fetchall()
+        if not videos:
+            return {}, set()
+        pieces: dict[int, list[dict]] = {}
+        qvec = None
+        try:
+            ids = ",".join(str(v["id"]) for v in videos)
+            for r in con.execute(f"SELECT id, video_id, text, vec FROM note_pieces "
+                                 f"WHERE video_id IN ({ids}) ORDER BY video_id, idx"):
+                pieces.setdefault(r["video_id"], []).append(dict(r))
+            qvec = self.query_vector(query)
+            for rows in pieces.values():
+                notemod.ensure_vectors(con, rows, self._query_vector, embed.DIMS)
+        except Exception:  # noqa: BLE001  (no model: word matches still work)
+            log.warning("could not embed notes for the notes retriever", exc_info=True)
+            qvec = None
+        qwords = tagmod.words(query)
+        hits: list[tuple[int, int, float, int]] = []     # (partial only, not full, -cosine, video)
+        strong: set[int] = set()
+        for v in videos:
+            full, partial = notemod.match_words(v["notes"], qwords, STOPWORDS)
+            sim = (notemod.best_similarity(pieces.get(v["id"], []), qvec, embed.DIMS)
+                   if qvec is not None else None)
+            meaning = sim is not None and sim >= notemod.MIN_SIM
+            if not (full or partial or meaning):
+                continue
+            if full or meaning:
+                strong.add(v["id"])
+            hits.append((0 if full or meaning else 1, 0 if full else 1,
+                         -(sim if sim is not None else 0.0), v["id"]))
+        hits.sort()
+        ranks: dict[int, int] = {}
+        strong_clips: set[int] = set()
+        for rank, (_, _, _, vid) in enumerate(hits, 1):
+            for (cid,) in con.execute("SELECT id FROM clips WHERE video_id=? ORDER BY idx", (vid,)):
+                ranks[cid] = rank
+                if vid in strong:
+                    strong_clips.add(cid)
+            if len(ranks) >= TAG_CANDIDATES:
+                break
+        return ranks, strong_clips
+
     def _confirmed_ranking(self, con: sqlite3.Connection, query: str,
                            lang: str | None) -> dict[int, int]:
         """Clip id -> rank for the confirmed clips of videos whose confirmed queries match this
@@ -674,7 +749,7 @@ class Searcher:
     def _merge(self, vec: list[int], word: list[int], tri: list[int],
                subject: list[int] | None = None, tag: dict[int, int] | None = None,
                confirmed: dict[int, int] | None = None, action: list[int] | None = None,
-               names: list[int] | None = None) -> list[Row]:
+               names: list[int] | None = None, notes: dict[int, int] | None = None) -> list[Row]:
         rank_v = {c: i for i, c in enumerate(vec, 1)}
         rank_w = {c: i for i, c in enumerate(word, 1)}
         rank_t = {c: i for i, c in enumerate(tri, 1)}
@@ -685,17 +760,18 @@ class Searcher:
         rank_a = {c: i for i, c in enumerate(action or [], 1)}
         rank_n = {c: i for i, c in enumerate(names or [], 1)}
         rank_g = tag or {}
+        rank_o = notes or {}
         rank_c = confirmed or {}
         rows = []
-        for c in rank_v.keys() | rank_k.keys() | rank_s.keys() | rank_a.keys() | rank_n.keys() | rank_g.keys() | rank_c.keys():
+        for c in rank_v.keys() | rank_k.keys() | rank_s.keys() | rank_a.keys() | rank_n.keys() | rank_g.keys() | rank_o.keys() | rank_c.keys():
             score = sum(self.weights[name] / (RRF_K + r[c]) for name, r in
                         (("vector", rank_v), ("keyword", rank_k), ("subject", rank_s),
                                       ("action", rank_a), ("names", rank_n), ("tag", rank_g),
-                                      ("confirmed", rank_c)) if c in r)
+                                      ("notes", rank_o), ("confirmed", rank_c)) if c in r)
             rows.append(Row(c, score, {"vector": rank_v.get(c), "keyword": rank_k.get(c),
                                        "word": rank_w.get(c), "trigram": rank_t.get(c),
                                        "subject": rank_s.get(c), "action": rank_a.get(c), "names": rank_n.get(c),
-                                       "tag": rank_g.get(c),
+                                       "tag": rank_g.get(c), "notes": rank_o.get(c),
                                        "confirmed": rank_c.get(c)}))
         rows.sort(key=lambda r: (-r.score, r.clip_id))
         return rows
@@ -755,15 +831,20 @@ class Searcher:
             self.timings["tag"] = time.perf_counter() - t
 
             t = time.perf_counter()
+            notes, strong_notes = (self._notes_ranking(con, query, lang)
+                                   if "notes" in self.retrievers else ({}, set()))
+            self.timings["notes"] = time.perf_counter() - t
+
+            t = time.perf_counter()
             confirmed = (self._confirmed_ranking(con, query, lang)
                          if "confirmed" in self.retrievers else {})
             self.timings["confirmed"] = time.perf_counter() - t
 
-            merged = self._merge(vec.ranked, word, tri, subject, tag, confirmed, action, named)
+            merged = self._merge(vec.ranked, word, tri, subject, tag, confirmed, action, named, notes)
             for r in merged:
                 r.similarity = vec.sim(r.clip_id)
             if not all_matches:
-                kept = [r for r in merged if self._relevant(r, vec.best, strong | full_names)]
+                kept = [r for r in merged if self._relevant(r, vec.best, strong | full_names | strong_notes)]
                 self.hidden = len(merged) - len(kept)
                 merged = kept
             if self.reranker:
@@ -834,7 +915,7 @@ class Searcher:
                 actions=actmod.split_actions(c["actions"]),
                 names=namesmod.combined(c["names"], c["characters"],
                                         drawn=namesmod.looks_drawn(c["caption"], c["subjects"])),
-                tags=tagmod.split_tags(c["tags"]),
+                tags=tagmod.split_tags(c["tags"]), notes=c["notes"] or "",
                 confirmed=conf.get(vid, (False, []))[0], confirmed_queries=conf.get(vid, (False, []))[1],
                 possible_duplicates=near.get(vid, []),
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
@@ -850,7 +931,7 @@ class Searcher:
             q = ",".join("?" * len(part))
             for r in con.execute(
                     "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
-                    "c.caption, c.subjects, c.actions, c.names, c.characters, c.thumb_path, v.tags, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
+                    "c.caption, c.subjects, c.actions, c.names, c.characters, c.thumb_path, v.tags, v.notes, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
                     f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
                     "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0", part):
                 out[r["id"]] = r
