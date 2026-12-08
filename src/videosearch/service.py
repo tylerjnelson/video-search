@@ -344,6 +344,12 @@ def failed_items(cfg: Config, con) -> list[dict]:
     return out
 
 
+def media_tag(sha256: str) -> str:
+    """Content tag for media URLs (`?v=`): video ids can be reused when a library is re-indexed,
+    so the URL changes with the file's content and a cached copy of another video is never used."""
+    return sha256[:16]
+
+
 def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launcher | None = None,
                ingest_factory: IngestFactory = default_ingest_factory,
                port: int | None = None, idle_check_seconds: float = 30.0,
@@ -425,8 +431,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         out = []
         for r in results:
             d = r.to_dict()
-            d["thumbnail"] = f"/api/thumb/{r.clip_id}" if r.thumbnail else None
-            d["video_url"] = f"/api/video/{r.video_id}"
+            d["thumbnail"] = f"/api/thumb/{r.clip_id}?v={media_tag(r.sha256)}" if r.thumbnail else None
+            d["video_url"] = f"/api/video/{r.video_id}?v={media_tag(r.sha256)}"
             d["windows_path"] = display_path(d["path"])
             for dup in d["duplicates"] + d["possible_duplicates"]:
                 dup["file_name"] = Path(dup["path"]).name
@@ -593,7 +599,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     def video_card(con, video_id: int) -> dict:
         # A duplicate record carries no probe data: its original's (same content) stand in.
         v = con.execute(
-            "SELECT v.id, v.path, v.size, COALESCE(o.tags, v.tags) AS tags, "
+            "SELECT v.id, v.path, v.size, v.sha256, COALESCE(o.tags, v.tags) AS tags, "
             "COALESCE(v.duration, o.duration) AS duration, "
             "COALESCE(v.width, o.width) AS width, COALESCE(v.height, o.height) AS height "
             "FROM videos v LEFT JOIN videos o ON o.id = v.duplicate_of WHERE v.id=?",
@@ -607,8 +613,9 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                 "windows_path": display_path(v["path"]),
                 "duration": v["duration"], "width": v["width"], "height": v["height"],
                 "size": v["size"], "tags": tagmod.split_tags(v["tags"]),
-                "video_url": f"/api/video/{v['id']}",
-                "thumbnail": f"/api/thumb/{clip['id']}" if clip and clip["thumb_path"] else None}
+                "video_url": f"/api/video/{v['id']}?v={media_tag(v['sha256'])}",
+                "thumbnail": (f"/api/thumb/{clip['id']}?v={media_tag(v['sha256'])}"
+                              if clip and clip["thumb_path"] else None)}
 
     @app.post("/api/neardup/{pair_id}/dismiss")
     def api_neardup_dismiss(pair_id: int):
@@ -785,7 +792,10 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         path = video_path(video_id)
         ctype = VIDEO_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] \
             or "application/octet-stream"
-        return FileResponse(path, media_type=ctype)   # Starlette answers Range with 206
+        # no-cache: the browser may keep a copy but must revalidate it (ETag) before use, so a
+        # re-indexed library can never replay another video under a reused id.
+        return FileResponse(path, media_type=ctype,   # Starlette answers Range with 206
+                            headers={"Cache-Control": "private, no-cache"})
 
     @app.get("/api/path/{video_id}")
     def api_path(video_id: int):

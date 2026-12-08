@@ -86,7 +86,7 @@ def test_duplicates_payload_has_card_fields(cfg, con, world):
     o, c = g["original"], g["copies"][0]
     assert (o["file_name"], o["missing"], o["duration"], o["width"], o["height"]) == \
         ("d.mp4", False, 12.5, 640, 360)
-    assert o["size"] == 50 and o["video_url"] == f"/api/video/{world['d']}" and o["path"].endswith("d.mp4")
+    assert o["size"] == 50 and o["video_url"].startswith(f"/api/video/{world['d']}?v=") and o["path"].endswith("d.mp4")
     assert o["thumbnail"].startswith("/api/thumb/")
     assert o["windows_path"] == display_path(o["path"]) and c["windows_path"] == display_path(c["path"])
     assert (c["video_id"], c["file_name"], c["missing"]) == (world["d2"], "d2.mp4", True)

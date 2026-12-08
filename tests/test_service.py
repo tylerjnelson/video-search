@@ -83,8 +83,8 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     assert set(body["timings_ms"]) >= {"vector", "keyword", "total"}
     top = body["results"][0]
     assert top["video_id"] == lib.a and top["clip_id"] == lib.c0
-    assert top["thumbnail"] == f"/api/thumb/{lib.c0}"          # a URL, never a filesystem path
-    assert top["video_url"] == f"/api/video/{lib.a}"
+    assert top["thumbnail"].startswith(f"/api/thumb/{lib.c0}?v=")          # a URL, never a filesystem path
+    assert top["video_url"] == f"/api/video/{lib.a}?v={top['sha256'][:16]}"
     assert "«quick brown fox»" in top["snippet"] or "«quick»" in top["snippet"]
     assert top["has_duplicates"] and top["duplicates"][0]["file_name"] == "a_copy.mp4"
     assert top["windows_path"] == display_path(top["path"])          # shown on the page
@@ -160,6 +160,7 @@ def test_video_range_streaming(cfg, lib):
     full = client.get(f"/api/video/{lib.a}")
     assert full.status_code == 200 and full.headers["content-type"] == "video/mp4"
     assert full.headers["accept-ranges"] == "bytes" and full.content == data
+    assert full.headers["cache-control"] == "private, no-cache"   # revalidate: ids can be reused
 
     part = client.get(f"/api/video/{lib.a}", headers={"Range": "bytes=10-19"})
     assert part.status_code == 206

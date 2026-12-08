@@ -214,7 +214,7 @@ While a job runs the service moves the query embedder to the CPU so queries do n
 - Request bodies reject unknown fields. Rescan, near-duplicate and regroup jobs touch only the database (and, for regroup, library folders) and do not move the query model to the CPU.
 
 **Media and open actions**
-- `GET /api/thumb/{clip_id}`, `GET /api/video/{video_id}` (HTTP Range so `<video>` can seek; content types fixed per extension), `GET /api/path/{video_id}`.
+- `GET /api/thumb/{clip_id}`, `GET /api/video/{video_id}` (HTTP Range so `<video>` can seek; content types fixed per extension). The URLs the API hands out carry `?v=<first 16 hex of the sha256>` and video responses send `Cache-Control: private, no-cache`, because ids can be reused when a library is re-indexed and a browser must never replay a cached copy of another video, `GET /api/path/{video_id}`.
 - `POST /api/open/{video_id}`, `/api/open_at/{clip_id}?t=seconds`, `/api/explorer/{video_id}`: they take database ids only; a file no longer at its recorded path gives 404.
 
 **Security.** The service has no login, so:
