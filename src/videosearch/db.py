@@ -234,6 +234,11 @@ MIGRATIONS: list[str] = [
         SELECT c.id, c.transcript, c.ocr_text, c.caption, c.subjects, v.orig_name
         FROM clips c JOIN videos v ON v.id = c.video_id;
     """,
+    # 7 -> 8: manual tags per video (normalised phrases joined by ", "; the sidecar file
+    # `tags.json` holds the same list and survives a database rebuild).
+    """
+    ALTER TABLE videos ADD COLUMN tags TEXT;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

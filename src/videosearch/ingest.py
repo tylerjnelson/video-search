@@ -33,7 +33,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, caption, db, embed, frames, groups, neardup, ocr, segment, subjects, transcribe
+from . import audio, caption, db, embed, frames, groups, neardup, ocr, segment, subjects, tags, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -728,6 +728,7 @@ class Ingest:
                 (sha, str(path), path.name, st.st_size, st.st_mtime),
             ).lastrowid
             log.info("new %s", path.name)
+            tags.restore_from_sidecar(con, vid, self._sidecars(sha))
         con.execute("COMMIT")
         result.new += 1
         return Video(vid, path, sha, self._sidecars(sha))

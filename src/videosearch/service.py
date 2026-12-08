@@ -39,7 +39,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import groups, manage, neardup
+from . import groups, manage, neardup, tags as tagmod
 from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError, display_path
@@ -255,6 +255,11 @@ class NearDupOptions(BaseModel):
     all: bool = False
 
 
+class TagsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tags: list[str] | str                       # a list, or one comma-separated string
+
+
 class BackfillOptions(_Options):
     stage: Literal["embed", "caption", "subjects", "audio", "translate"]
 
@@ -425,6 +430,28 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         return {"query": q, "lang": lang, "device": searcher.device, "timings_ms": timings,
                 "all": all, "hidden": searcher.hidden, "results": out}
 
+    # ---- manual tags
+
+    @app.get("/api/videos/{video_id}/tags")
+    def api_tags(video_id: int):
+        with connect() as con:
+            tags = tagmod.get_tags(con, video_id)
+        if tags is None:
+            raise HTTPException(404, "unknown video")
+        return {"video_id": video_id, "tags": tags}
+
+    @app.put("/api/videos/{video_id}/tags")
+    def api_set_tags(video_id: int, body: TagsBody):
+        """Replace the video's tags; answers with the normalised list. Search sees them at once."""
+        try:
+            with connect() as con:
+                tags = tagmod.set_tags(con, cfg.folders.sidecars, video_id, body.tags)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        if tags is None:
+            raise HTTPException(404, "unknown video")
+        return {"video_id": video_id, "tags": tags}
+
     @app.get("/api/languages")
     def api_languages():
         counts: dict[str, dict] = {}
@@ -517,7 +544,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     def video_card(con, video_id: int) -> dict:
         # A duplicate record carries no probe data: its original's (same content) stand in.
         v = con.execute(
-            "SELECT v.id, v.path, v.size, COALESCE(v.duration, o.duration) AS duration, "
+            "SELECT v.id, v.path, v.size, COALESCE(o.tags, v.tags) AS tags, "
+            "COALESCE(v.duration, o.duration) AS duration, "
             "COALESCE(v.width, o.width) AS width, COALESCE(v.height, o.height) AS height "
             "FROM videos v LEFT JOIN videos o ON o.id = v.duplicate_of WHERE v.id=?",
             (video_id,)).fetchone()
@@ -529,7 +557,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         return {"video_id": v["id"], "file_name": Path(v["path"]).name, "path": v["path"],
                 "windows_path": display_path(v["path"]),
                 "duration": v["duration"], "width": v["width"], "height": v["height"],
-                "size": v["size"], "video_url": f"/api/video/{v['id']}",
+                "size": v["size"], "tags": tagmod.split_tags(v["tags"]),
+                "video_url": f"/api/video/{v['id']}",
                 "thumbnail": f"/api/thumb/{clip['id']}" if clip and clip["thumb_path"] else None}
 
     @app.post("/api/neardup/{pair_id}/dismiss")

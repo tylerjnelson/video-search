@@ -173,6 +173,46 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def cmd_tags(args: argparse.Namespace) -> int:
+    from . import tags as tagmod
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        ref = args.video
+        if ref.isdigit():
+            rows = con.execute("SELECT id FROM videos WHERE id=?", (int(ref),)).fetchall()
+        else:
+            rows = [r for r in con.execute(
+                "SELECT id, path, orig_name, duplicate_of FROM videos ORDER BY id")
+                if ref in (Path(r["path"]).name, r["orig_name"])]
+            originals = [r for r in rows if r["duplicate_of"] is None]
+            rows = originals or rows
+        if not rows:
+            raise ConfigError(f"no video with id or file name {ref!r}")
+        if len(rows) > 1:
+            raise ConfigError(f"{len(rows)} videos are named {ref!r}; use an id: "
+                              + ", ".join(str(r["id"]) for r in rows))
+        vid = rows[0]["id"]
+        try:
+            current = tagmod.get_tags(con, vid) or []
+            tags = current
+            if args.set is not None:
+                tags = tagmod.normalize_tags(args.set)
+            tags = tagmod.normalize_tags([*tags, *(args.add or [])])
+            drop = set(tagmod.normalize_tags(args.remove or []))
+            tags = [t for t in tags if t not in drop]
+            if args.set is not None or args.add or args.remove:
+                tags = tagmod.set_tags(con, cfg.folders.sidecars, vid, tags)
+        except ValueError as e:
+            raise ConfigError(str(e)) from None
+    finally:
+        con.close()
+    print(", ".join(tags) if tags else "(no tags)")
+    return 0
+
+
 def cmd_caption(args: argparse.Namespace) -> int:
     from .ingest import Ingest
 
@@ -681,6 +721,14 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     ing.add_argument("-v", "--verbose", action="store_true", help="debug output")
     ing.set_defaults(func=cmd_ingest)
+
+    tg = sub.add_parser("tags", help="show or change a video's manual tags (phrases search matches, "
+                                     "e.g. a song title or an inside joke)")
+    tg.add_argument("video", help="video id or file name")
+    tg.add_argument("--set", metavar="TAGS", help='replace all tags with this comma-separated list ("" clears)')
+    tg.add_argument("--add", action="append", metavar="TAG", help="add a tag (repeatable)")
+    tg.add_argument("--remove", action="append", metavar="TAG", help="remove a tag (repeatable)")
+    tg.set_defaults(func=cmd_tags)
 
     cap = sub.add_parser("caption", help="add missing or out-of-date visual captions to library files")
     cap.add_argument("--limit", type=int, help="max files this run (0 = no limit)")

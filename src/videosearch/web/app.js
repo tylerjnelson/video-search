@@ -226,6 +226,57 @@
     return { el: box, seek: api_.seek };
   }
 
+  // ------------------------------------------------------------------ manual tags
+
+  /* The user's tags of one video: chips plus a small edit button. The button swaps the chips for a
+     text field (comma-separated); Enter saves through the API, Escape cancels. The saved,
+     normalised list comes back from the server and is shown without re-running anything. */
+  function makeTagEditor(videoId, initial) {
+    var tags = (initial || []).slice();
+    var box = h("p", { class: "manual-tags" });
+
+    function show() {
+      clear(box);
+      tags.forEach(function (t) { box.appendChild(h("span", { class: "manual-tag", title: "Tag you added" }, t)); });
+      box.appendChild(h("button", { type: "button", class: "link tag-edit",
+        title: "Edit the tags search uses for this video",
+        onclick: edit }, tags.length ? "edit tags" : "+ tag"));
+    }
+
+    function edit() {
+      clear(box);
+      var msg = h("span", { class: "msg", role: "status" });
+      var input = h("input", { type: "text", class: "tag-input", value: tags.join(", "),
+        placeholder: "tags, comma-separated", "aria-label": "Tags (comma-separated)", maxlength: "1000" });
+      var saving = false;
+      input.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") { ev.preventDefault(); show(); return; }
+        if (ev.key !== "Enter" || saving) return;
+        ev.preventDefault();
+        saving = true;
+        input.disabled = true;
+        api("/api/videos/" + videoId + "/tags", { method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tags: input.value }) }).then(function (d) {
+          tags = d.tags || [];
+          show();
+        }, function (e) {
+          saving = false;
+          input.disabled = false;
+          setMsg(msg, "Could not save: " + e.message, "err");
+          input.focus();
+        });
+      });
+      box.appendChild(input);
+      box.appendChild(msg);
+      input.focus();
+      input.select();
+    }
+
+    show();
+    return box;
+  }
+
   // ------------------------------------------------------------------ results
 
   function highlightEl(tag, cls, text) {
@@ -276,6 +327,7 @@
       r.subjects.forEach(function (t) { tags.appendChild(h("span", { class: "subject-tag" }, t)); });
       body.appendChild(tags);
     }
+    body.appendChild(makeTagEditor(r.video_id, r.tags));
 
     var more = r.more_matches || [];
     if (r.more_total > 0 || more.length) {
@@ -444,7 +496,8 @@
     }
     return h("div", { class: "dupitem nearitem filecard" }, media, title,
       h("div", { class: "muted small" }, videoInfo(v)),
-      h("div", { class: "pathline" }, v.windows_path || v.path), o.note, actions);
+      h("div", { class: "pathline" }, v.windows_path || v.path), makeTagEditor(v.video_id, v.tags),
+      o.note, actions);
   }
 
   function renderNearPair(p, box, refresh) {

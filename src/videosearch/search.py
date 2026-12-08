@@ -13,6 +13,11 @@ takes part according to `keyword_mode`: "quoted" (default: only when the query c
              phrases are canonicalised (`subjects.canonical`) and clips whose `subjects`
              contain one of them are ranked by the number of matched terms, then by the
              position of the matched subject (first subject = strongest).
+  * tag:     always on: the manual tags of a video (`tags.py`). A tag matches when its words occur
+             as a whole-word sequence in the query (a one-word tag equals a query word), or,
+             weaker, when a query word equals one word of a multi-word tag. Videos rank by full
+             matches first, then by the number of query words matched. Every clip of a matching
+             video gets the video's rank (the other retrievers pick its best clip).
   * keyword: FTS5 BM25 over `clips_fts` (unicode61) and, for tokens of 3+ characters,
              `clips_fts_tri` (trigram, which is what finds CJK substrings). A clip's
              keyword rank is the better of its two ranks, so a word-and-substring hit is
@@ -32,7 +37,10 @@ A subject hit is exact (the stored subject, or the last word of a longer one suc
 cat", equals the canonical term) and needs no coverage gate. It is fused with weight
 `DEFAULT_WEIGHTS["subject"]`.
 
-Relevance cutoff: a clip without a (gated) keyword hit or a subject hit is dropped when its raw cosine is
+A tag hit needs no coverage gate either and is fused with weight `DEFAULT_WEIGHTS["tag"]`, high
+enough that a tagged video beats a plain vector hit.
+
+Relevance cutoff: a clip without a (gated) keyword hit, a subject hit or a tag hit is dropped when its raw cosine is
 below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
 Both values are provisional (see spec/deferred.md). `all_matches=True` switches the cutoff off.
 
@@ -54,7 +62,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import db, embed, neardup, subjects as subj
+from . import db, embed, neardup, subjects as subj, tags as tagmod
 from .config import KEYWORD_MODES
 
 log = logging.getLogger(__name__)
@@ -66,12 +74,14 @@ SNIPPET_CHARS = 200
 SNIPPET_TOKENS = 24
 HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
 CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
-DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.8}   # meaning first, words as a boost
+DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.8,
+                   "tag": 1.5}   # meaning first, words as a boost
 MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
 SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
 COVERAGE_FRACTION = 0.5   # longer queries: share of terms a keyword hit must cover
 SUBJECT_CANDIDATES = 2000 # subject hits kept (every clip with the subject should be found)
+TAG_CANDIDATES = 2000     # clips of tag-matching videos kept
 
 
 # --------------------------------------------------------------------------- query text
@@ -147,7 +157,7 @@ class ClipHit:
     start: float
     end: float
     score: float
-    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject (1-based)
+    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject, tag (1-based)
     similarity: float | None = None  # raw cosine of the query and this clip
 
 
@@ -173,6 +183,7 @@ class VideoResult:
     similarity: float | None = None  # raw cosine of the query and the best clip (None: no vector)
     translation: str | None = None   # English text of the best clip's non-English speech
     subjects: list[str] = field(default_factory=list)   # main subjects of the best clip
+    tags: list[str] = field(default_factory=list)       # the user's manual tags of the video
     possible_duplicates: list[dict] = field(default_factory=list)  # [{video_id, path, score, pair_id}]
     more_matches: list[ClipHit] = field(default_factory=list)
     more_total: int = 0
@@ -233,7 +244,7 @@ class Searcher:
         self.last_used: float | None = None   # time.time() of the last search
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
         # Hooks for the evaluation harness (see eval.py); the service leaves them alone.
-        self.retrievers = frozenset({"vector", "keyword", "subject"})   # which retrievers take part
+        self.retrievers = frozenset({"vector", "keyword", "subject", "tag"})   # which retrievers take part
         self.matrix_override: np.ndarray | None = None       # replaces the clip vectors (rows as `_ids`)
         self.query_cache: dict[str, np.ndarray] | None = None  # memoises query vectors when a dict
         self._embedder = None
@@ -425,6 +436,34 @@ class Searcher:
         return [cid for _, _, cid in hits[:SUBJECT_CANDIDATES]]
 
     @staticmethod
+    def _tag_ranking(con: sqlite3.Connection, query: str, lang: str | None) -> dict[int, int]:
+        """Clip id -> rank for the clips of videos whose manual tags match the query (see
+        `tags.match_tags`). All clips of one video share its rank; videos with a full tag match
+        come first, then those matching more query words."""
+        qwords = tagmod.words(query)
+        if not qwords:
+            return {}
+        sql = ("SELECT v.id, v.tags FROM videos v WHERE v.tags IS NOT NULL AND v.tags != '' "
+               "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")
+        args: list = []
+        if lang:
+            sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
+            args += [lang.lower()] * 2
+        hits: list[tuple[int, int, int]] = []     # (not full, -query words matched, video id)
+        for vid, stored in con.execute(sql, args).fetchall():
+            full, covered = tagmod.match_tags(tagmod.split_tags(stored), qwords, STOPWORDS)
+            if covered:
+                hits.append((0 if full else 1, -len(covered), vid))
+        hits.sort()
+        ranks: dict[int, int] = {}
+        for rank, (_, _, vid) in enumerate(hits, 1):
+            for (cid,) in con.execute("SELECT id FROM clips WHERE video_id=? ORDER BY idx", (vid,)):
+                ranks[cid] = rank
+            if len(ranks) >= TAG_CANDIDATES:
+                break
+        return ranks
+
+    @staticmethod
     def _gate(con: sqlite3.Connection, parts: list[tuple[str, bool]], word: list[int],
               tri: list[int], lang: str | None = None) -> tuple[list[int], list[int]]:
         """Keep only keyword hits that are strong: they match a quoted phrase of the query, or
@@ -458,7 +497,7 @@ class Searcher:
     # ---- merge
 
     def _merge(self, vec: list[int], word: list[int], tri: list[int],
-               subject: list[int] | None = None) -> list[Row]:
+               subject: list[int] | None = None, tag: dict[int, int] | None = None) -> list[Row]:
         rank_v = {c: i for i, c in enumerate(vec, 1)}
         rank_w = {c: i for i, c in enumerate(word, 1)}
         rank_t = {c: i for i, c in enumerate(tri, 1)}
@@ -466,13 +505,15 @@ class Searcher:
         order = sorted(best, key=lambda c: (best[c], rank_w.get(c, 10**9)))
         rank_k = {c: i for i, c in enumerate(order, 1)}
         rank_s = {c: i for i, c in enumerate(subject or [], 1)}
+        rank_g = tag or {}
         rows = []
-        for c in rank_v.keys() | rank_k.keys() | rank_s.keys():
+        for c in rank_v.keys() | rank_k.keys() | rank_s.keys() | rank_g.keys():
             score = sum(self.weights[name] / (RRF_K + r[c]) for name, r in
-                        (("vector", rank_v), ("keyword", rank_k), ("subject", rank_s)) if c in r)
+                        (("vector", rank_v), ("keyword", rank_k), ("subject", rank_s),
+                                      ("tag", rank_g)) if c in r)
             rows.append(Row(c, score, {"vector": rank_v.get(c), "keyword": rank_k.get(c),
                                        "word": rank_w.get(c), "trigram": rank_t.get(c),
-                                       "subject": rank_s.get(c)}))
+                                       "subject": rank_s.get(c), "tag": rank_g.get(c)}))
         rows.sort(key=lambda r: (-r.score, r.clip_id))
         return rows
 
@@ -516,7 +557,11 @@ class Searcher:
                        if "subject" in self.retrievers else [])
             self.timings["subject"] = time.perf_counter() - t
 
-            merged = self._merge(vec.ranked, word, tri, subject)
+            t = time.perf_counter()
+            tag = self._tag_ranking(con, query, lang) if "tag" in self.retrievers else {}
+            self.timings["tag"] = time.perf_counter() - t
+
+            merged = self._merge(vec.ranked, word, tri, subject, tag)
             for r in merged:
                 r.similarity = vec.sim(r.clip_id)
             if not all_matches:
@@ -541,7 +586,7 @@ class Searcher:
 
     def _relevant(self, row: Row, best: float | None) -> bool:
         if row.ranks["keyword"] is not None or row.ranks.get("subject") is not None \
-                or row.similarity is None or best is None:
+                or row.ranks.get("tag") is not None or row.similarity is None or best is None:
             return True
         return row.similarity >= self.min_similarity and row.similarity >= best - self.margin
 
@@ -585,6 +630,7 @@ class Searcher:
                 has_duplicates=bool(dups.get(vid)), duplicates=dups.get(vid, []),
                 score=best.score, ranks=best.ranks, similarity=best.similarity,
                 translation=c["translation"], subjects=subj.split_subjects(c["subjects"]),
+                tags=tagmod.split_tags(c["tags"]),
                 possible_duplicates=near.get(vid, []),
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
                                       r.score, r.ranks, r.similarity) for r in rest[:MORE_MATCHES]],
@@ -599,7 +645,7 @@ class Searcher:
             q = ",".join("?" * len(part))
             for r in con.execute(
                     "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
-                    "c.caption, c.subjects, c.thumb_path, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
+                    "c.caption, c.subjects, c.thumb_path, v.tags, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
                     f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
                     "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0", part):
                 out[r["id"]] = r

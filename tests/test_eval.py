@@ -125,7 +125,7 @@ def test_run_variants(con, searcher_library, fake_embedder):
     assert set(report) == {"default", "vector", "hybrid", "keyword", "hybrid_equal"}
     assert ev.DEFAULT_VARIANTS[0] == "default"                 # the per-query table is for the first
     assert len(calls) == 2                                     # model queried once per query text
-    assert s.query_cache is None and s.retrievers == {"vector", "keyword", "subject"} and s.matrix_override is None
+    assert s.query_cache is None and s.retrievers == {"vector", "keyword", "subject", "tag"} and s.matrix_override is None
     for name in ("default", "hybrid", "vector", "keyword"):
         assert report[name]["summary"]["all"]["recall@1"] == 1.0
     assert report["keyword"]["queries"][0]["similarity"] is None
