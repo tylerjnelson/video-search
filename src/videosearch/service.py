@@ -39,7 +39,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import groups, manage, neardup, tags as tagmod
+from . import confirmed as confmod, groups, manage, neardup, tags as tagmod
 from .rescan import rescan
 from .search import Searcher
 from .winopen import Launcher, LaunchError, display_path
@@ -260,6 +260,12 @@ class TagsBody(BaseModel):
     tags: list[str] | str                       # a list, or one comma-separated string
 
 
+class ConfirmBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str
+    clip_id: int | None = None                  # the clip shown on the card (confirm only)
+
+
 class BackfillOptions(_Options):
     stage: Literal["embed", "caption", "subjects", "audio", "translate"]
 
@@ -451,6 +457,49 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         if tags is None:
             raise HTTPException(404, "unknown video")
         return {"video_id": video_id, "tags": tags}
+
+    # ---- confirmed queries
+
+    @app.get("/api/videos/{video_id}/confirmed")
+    def api_confirmed(video_id: int):
+        with connect() as con:
+            items = confmod.list_confirmed(con, video_id)
+        if items is None:
+            raise HTTPException(404, "unknown video")
+        return {"video_id": video_id, "queries": items}
+
+    @app.post("/api/videos/{video_id}/confirm")
+    def api_confirm(video_id: int, body: ConfirmBody):
+        """Save a query as confirmed for the video ("this is the one"). The query's vector comes
+        from the searcher (a recent search's, so normally no model call); when it cannot be
+        embedded the vector is left empty and filled by a later search."""
+        try:
+            query = confmod.check_query(body.query)
+            with connect() as con:
+                if con.execute("SELECT 1 FROM videos WHERE id=?", (video_id,)).fetchone() is None:
+                    raise HTTPException(404, "unknown video")
+                try:
+                    vec = searcher.query_vector(query)
+                except Exception:  # noqa: BLE001
+                    log.warning("could not embed a confirmed query", exc_info=True)
+                    vec = None
+                items = confmod.confirm(con, cfg.folders.sidecars, video_id, query,
+                                        body.clip_id, vec)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        return {"video_id": video_id, "confirmed": True, "queries": items}
+
+    @app.delete("/api/videos/{video_id}/confirm")
+    def api_unconfirm(video_id: int, body: ConfirmBody | None = None, query: str | None = None):
+        """Remove a confirmed query; give it as JSON {"query": ...} or as `?query=`."""
+        text = body.query if body is not None else query
+        if not text or not text.strip():
+            raise HTTPException(422, "a query is needed")
+        with connect() as con:
+            items = confmod.unconfirm(con, cfg.folders.sidecars, video_id, text)
+        if items is None:
+            raise HTTPException(404, "unknown video")
+        return {"video_id": video_id, "confirmed": False, "queries": items}
 
     @app.get("/api/languages")
     def api_languages():

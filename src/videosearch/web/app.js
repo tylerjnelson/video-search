@@ -277,6 +277,52 @@
     return box;
   }
 
+  // ------------------------------------------------------------------ confirmed queries
+
+  /* The "this is the video I wanted" check on a result card. On saves the search query (and the
+     clip shown) as confirmed for the video, off removes it; the button flips without re-running
+     the search. The tooltip lists the video's saved queries. */
+  function makeConfirmButton(r, query) {
+    var on = !!r.confirmed;
+    var saved = (r.confirmed_queries || []).slice();
+    var btn = h("button", { type: "button", class: "confirm-btn" });
+    var count = h("span", { class: "confirm-count" });
+    btn.appendChild(h("span", { class: "confirm-mark", "aria-hidden": "true" }, "\u2713"));
+    btn.appendChild(count);
+
+    function norm(t) { return String(t).toLowerCase().split(/\s+/).filter(Boolean).join(" "); }
+
+    function paint() {
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.setAttribute("aria-label", "This is the video I wanted");
+      btn.classList.toggle("on", on);
+      count.textContent = saved.length ? String(saved.length) : "";
+      btn.title = (on ? "Saved for this search. Click to undo." : "This is the video I wanted: remember it for this search.") +
+        (saved.length ? "\nSaved searches: " + saved.join("; ") : "");
+    }
+
+    btn.addEventListener("click", function () {
+      if (btn.disabled || !query) return;
+      btn.disabled = true;
+      var path = "/api/videos/" + r.video_id + "/confirm";
+      var req = on
+        ? api(path, { method: "DELETE", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: query }) })
+        : post(path, { query: query, clip_id: r.clip_id });
+      req.then(function (d) {
+        saved = (d.queries || []).map(function (q) { return q.query; });
+        on = saved.some(function (q) { return norm(q) === norm(query); });
+        btn.disabled = false;
+        paint();
+      }, function (e) {
+        btn.disabled = false;
+        btn.title = "Could not save: " + e.message;
+      });
+    });
+    paint();
+    return btn;
+  }
+
   // ------------------------------------------------------------------ results
 
   function highlightEl(tag, cls, text) {
@@ -287,11 +333,12 @@
     return el;
   }
 
-  function renderResult(r) {
+  function renderResult(r, query) {
     var preview = makePreview(r, r.start);
     var title = h("div", { class: "title" },
       h("span", { class: "fname" }, r.file_name),
-      h("span", { class: "time" }, U.fmtRange(r.start, r.end)));
+      h("span", { class: "time" }, U.fmtRange(r.start, r.end)),
+      makeConfirmButton(r, query));
 
     var meta = h("div", { class: "meta" });
     if (r.speech_lang) meta.appendChild(h("span", { class: "badge", title: "Speech language" }, "speech: " + r.speech_lang));
@@ -408,7 +455,7 @@
         ? res.length + " video" + (res.length === 1 ? "" : "s") + " · " +
           Math.round((data.timings_ms && data.timings_ms.total) || 0) + " ms (" + data.device + ")"
         : (p.all || !data.hidden ? "No matches." : "No good matches.");
-      res.forEach(function (r) { out.appendChild(renderResult(r)); });
+      res.forEach(function (r) { out.appendChild(renderResult(r, data.query)); });
       if (!p.all && data.hidden) {
         out.appendChild(h("p", { class: "empty" },
           res.length ? "Weaker matches are hidden. " : "Nothing matched well. ",

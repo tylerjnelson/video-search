@@ -37,10 +37,20 @@ A subject hit is exact (the stored subject, or the last word of a longer one suc
 cat", equals the canonical term) and needs no coverage gate. It is fused with weight
 `DEFAULT_WEIGHTS["subject"]`.
 
+  * confirmed: always on: queries the user confirmed with "this is the video I wanted"
+             (`confirmed.py`). A stored query matches when its normal form equals the search's
+             (exact) or the cosine of the two query vectors is at least `confirmed.MIN_SIM`;
+             exact matches rank first, then by cosine, one rank per video. Only the confirmed
+             clip gets the rank (so the card shows it); if that clip is gone, every clip of the
+             video does. Stored vectors missing from the table are embedded and saved here.
+
 A tag hit needs no coverage gate either and is fused with weight `DEFAULT_WEIGHTS["tag"]`, high
 enough that a tagged video beats a plain vector hit.
 
-Relevance cutoff: a clip without a (gated) keyword hit, a subject hit or a tag hit is dropped when its raw cosine is
+A confirmed hit is fused with weight `DEFAULT_WEIGHTS["confirmed"]`, high enough that a confirmed
+video comes first for the same or a similar query.
+
+Relevance cutoff: a clip without a (gated) keyword hit, a subject hit, a tag hit or a confirmed hit is dropped when its raw cosine is
 below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
 Both values are provisional (see spec/deferred.md). `all_matches=True` switches the cutoff off.
 
@@ -62,7 +72,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import db, embed, neardup, subjects as subj, tags as tagmod
+from . import confirmed as confmod, db, embed, neardup, subjects as subj, tags as tagmod
 from .config import KEYWORD_MODES
 
 log = logging.getLogger(__name__)
@@ -75,13 +85,14 @@ SNIPPET_TOKENS = 24
 HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
 CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
 DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.8,
-                   "tag": 1.5}   # meaning first, words as a boost
+                   "tag": 1.5, "confirmed": 2.0}   # meaning first, words as a boost
 MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
 SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
 COVERAGE_FRACTION = 0.5   # longer queries: share of terms a keyword hit must cover
 SUBJECT_CANDIDATES = 2000 # subject hits kept (every clip with the subject should be found)
 TAG_CANDIDATES = 2000     # clips of tag-matching videos kept
+RECENT_QUERIES = 32       # query vectors kept for confirming a result without a model call
 
 
 # --------------------------------------------------------------------------- query text
@@ -157,7 +168,7 @@ class ClipHit:
     start: float
     end: float
     score: float
-    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject, tag (1-based)
+    ranks: dict[str, int | None]    # per retriever: vector, keyword, word, trigram, subject, tag, confirmed (1-based)
     similarity: float | None = None  # raw cosine of the query and this clip
 
 
@@ -184,6 +195,8 @@ class VideoResult:
     translation: str | None = None   # English text of the best clip's non-English speech
     subjects: list[str] = field(default_factory=list)   # main subjects of the best clip
     tags: list[str] = field(default_factory=list)       # the user's manual tags of the video
+    confirmed: bool = False       # the video is confirmed for exactly this query (normal form)
+    confirmed_queries: list[str] = field(default_factory=list)   # all queries confirmed for it
     possible_duplicates: list[dict] = field(default_factory=list)  # [{video_id, path, score, pair_id}]
     more_matches: list[ClipHit] = field(default_factory=list)
     more_total: int = 0
@@ -244,10 +257,11 @@ class Searcher:
         self.last_used: float | None = None   # time.time() of the last search
         self.timings: dict[str, float] = {}   # seconds spent in the last search, by step
         # Hooks for the evaluation harness (see eval.py); the service leaves them alone.
-        self.retrievers = frozenset({"vector", "keyword", "subject", "tag"})   # which retrievers take part
+        self.retrievers = frozenset({"vector", "keyword", "subject", "tag", "confirmed"})   # which retrievers take part
         self.matrix_override: np.ndarray | None = None       # replaces the clip vectors (rows as `_ids`)
         self.query_cache: dict[str, np.ndarray] | None = None  # memoises query vectors when a dict
         self._embedder = None
+        self._recent: dict[str, np.ndarray] = {}   # last query vectors, so confirming needs no model call
         self._model_lock = threading.Lock()
         self._data_lock = threading.Lock()   # keeps refresh() from swapping the arrays mid-search
         self._ids = np.zeros(0, dtype=np.int64)
@@ -330,13 +344,25 @@ class Searcher:
             self.query_cache[query] = vec
         return vec
 
+    def query_vector(self, query: str) -> np.ndarray:
+        """Unit vector of a query: the one of a recent search when there is one (no model call),
+        else embedded now (which loads the model if needed)."""
+        query = query.strip()
+        vec = self._recent.get(query)
+        return vec if vec is not None else self._query_vector(query)
+
     def _embed_query(self, query: str) -> np.ndarray:
         with self._model_lock:
             if self._embedder is None:
                 t0 = time.perf_counter()
                 self._embedder = embed.load_model(self.device)
                 self.timings["load"] = time.perf_counter() - t0
-            return embed.unit(self._embedder.embed_query(query))
+            vec = embed.unit(self._embedder.embed_query(query))
+            self._recent.pop(query, None)
+            self._recent[query] = vec
+            while len(self._recent) > RECENT_QUERIES:
+                del self._recent[next(iter(self._recent))]
+            return vec
 
     def unload(self) -> None:
         """Free the query embedder (and its GPU memory); the vector matrix stays."""
@@ -463,6 +489,63 @@ class Searcher:
                 break
         return ranks
 
+    def _confirmed_ranking(self, con: sqlite3.Connection, query: str,
+                           lang: str | None) -> dict[int, int]:
+        """Clip id -> rank for the confirmed clips of videos whose confirmed queries match this
+        query (see `confirmed.match`); one rank per video, exact matches first. Stored queries
+        without a vector are embedded and saved on the way."""
+        sql = ("SELECT q.id, q.video_id, q.clip_id, q.clip_idx, q.query, q.norm, q.vec "
+               "FROM confirmed_queries q JOIN videos v ON v.id = q.video_id "
+               "WHERE v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")
+        args: list = []
+        if lang:
+            sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
+            args += [lang.lower()] * 2
+        rows = [dict(r) for r in con.execute(sql, args)]
+        if not rows:
+            return {}
+        try:
+            qvec = self._query_vector(query)
+            for r in rows:
+                if confmod.from_blob(r["vec"], embed.DIMS) is None:
+                    r["vec"] = confmod.to_blob(self._query_vector(r["query"]))
+                    con.execute("UPDATE confirmed_queries SET vec=? WHERE id=?", (r["vec"], r["id"]))
+        except Exception:  # noqa: BLE001  (no model: exact matches still work)
+            log.warning("could not embed queries for the confirmed retriever", exc_info=True)
+            qvec = None
+        ranks: dict[int, int] = {}
+        seen: set[int] = set()
+        for _, _, _, r in confmod.match(rows, confmod.norm(query), qvec, embed.DIMS):
+            if r["video_id"] in seen:
+                continue
+            seen.add(r["video_id"])
+            clips = [c[0] for c in con.execute(
+                "SELECT id FROM clips WHERE video_id=? AND id=?", (r["video_id"], r["clip_id"] or -1))]
+            if not clips and r["clip_idx"] is not None:
+                clips = [c[0] for c in con.execute(
+                    "SELECT id FROM clips WHERE video_id=? AND idx=?", (r["video_id"], r["clip_idx"]))]
+            if not clips:
+                clips = [c[0] for c in con.execute(
+                    "SELECT id FROM clips WHERE video_id=? ORDER BY idx", (r["video_id"],))]
+            for cid in clips:
+                ranks[cid] = len(seen)
+        return ranks
+
+    @staticmethod
+    def _confirmed_info(con: sqlite3.Connection, video_ids: list[int],
+                        query: str) -> dict[int, tuple[bool, list[str]]]:
+        """Per video: (confirmed for exactly this query, all its confirmed query texts)."""
+        out: dict[int, tuple[bool, list[str]]] = {}
+        if not video_ids:
+            return out
+        key = confmod.norm(query)
+        q = ",".join("?" * len(video_ids))
+        for r in con.execute(f"SELECT video_id, query, norm FROM confirmed_queries "
+                             f"WHERE video_id IN ({q}) ORDER BY id", video_ids):
+            exact, texts = out.get(r["video_id"], (False, []))
+            out[r["video_id"]] = (exact or r["norm"] == key, texts + [r["query"]])
+        return out
+
     @staticmethod
     def _gate(con: sqlite3.Connection, parts: list[tuple[str, bool]], word: list[int],
               tri: list[int], lang: str | None = None) -> tuple[list[int], list[int]]:
@@ -497,7 +580,8 @@ class Searcher:
     # ---- merge
 
     def _merge(self, vec: list[int], word: list[int], tri: list[int],
-               subject: list[int] | None = None, tag: dict[int, int] | None = None) -> list[Row]:
+               subject: list[int] | None = None, tag: dict[int, int] | None = None,
+               confirmed: dict[int, int] | None = None) -> list[Row]:
         rank_v = {c: i for i, c in enumerate(vec, 1)}
         rank_w = {c: i for i, c in enumerate(word, 1)}
         rank_t = {c: i for i, c in enumerate(tri, 1)}
@@ -506,14 +590,16 @@ class Searcher:
         rank_k = {c: i for i, c in enumerate(order, 1)}
         rank_s = {c: i for i, c in enumerate(subject or [], 1)}
         rank_g = tag or {}
+        rank_c = confirmed or {}
         rows = []
-        for c in rank_v.keys() | rank_k.keys() | rank_s.keys() | rank_g.keys():
+        for c in rank_v.keys() | rank_k.keys() | rank_s.keys() | rank_g.keys() | rank_c.keys():
             score = sum(self.weights[name] / (RRF_K + r[c]) for name, r in
                         (("vector", rank_v), ("keyword", rank_k), ("subject", rank_s),
-                                      ("tag", rank_g)) if c in r)
+                                      ("tag", rank_g), ("confirmed", rank_c)) if c in r)
             rows.append(Row(c, score, {"vector": rank_v.get(c), "keyword": rank_k.get(c),
                                        "word": rank_w.get(c), "trigram": rank_t.get(c),
-                                       "subject": rank_s.get(c), "tag": rank_g.get(c)}))
+                                       "subject": rank_s.get(c), "tag": rank_g.get(c),
+                                       "confirmed": rank_c.get(c)}))
         rows.sort(key=lambda r: (-r.score, r.clip_id))
         return rows
 
@@ -561,7 +647,12 @@ class Searcher:
             tag = self._tag_ranking(con, query, lang) if "tag" in self.retrievers else {}
             self.timings["tag"] = time.perf_counter() - t
 
-            merged = self._merge(vec.ranked, word, tri, subject, tag)
+            t = time.perf_counter()
+            confirmed = (self._confirmed_ranking(con, query, lang)
+                         if "confirmed" in self.retrievers else {})
+            self.timings["confirmed"] = time.perf_counter() - t
+
+            merged = self._merge(vec.ranked, word, tri, subject, tag, confirmed)
             for r in merged:
                 r.similarity = vec.sim(r.clip_id)
             if not all_matches:
@@ -570,7 +661,7 @@ class Searcher:
                 merged = kept
             if self.reranker:
                 merged = self.reranker(query, merged)
-            results = self._group(con, merged, limit, word_expr, tri_expr, set(word), set(tri))
+            results = self._group(con, merged, limit, word_expr, tri_expr, set(word), set(tri), query)
         finally:
             if own:
                 con.close()
@@ -586,14 +677,16 @@ class Searcher:
 
     def _relevant(self, row: Row, best: float | None) -> bool:
         if row.ranks["keyword"] is not None or row.ranks.get("subject") is not None \
-                or row.ranks.get("tag") is not None or row.similarity is None or best is None:
+                or row.ranks.get("tag") is not None or row.ranks.get("confirmed") is not None \
+                or row.similarity is None or best is None:
             return True
         return row.similarity >= self.min_similarity and row.similarity >= best - self.margin
 
     # ---- grouping and details
 
     def _group(self, con: sqlite3.Connection, merged: list[Row], limit: int, word_expr: str | None,
-               tri_expr: str | None, word_hits: set[int], tri_hits: set[int]) -> list[VideoResult]:
+               tri_expr: str | None, word_hits: set[int], tri_hits: set[int],
+               query: str = "") -> list[VideoResult]:
         if not merged:
             return []
         info = self._clip_info(con, [r.clip_id for r in merged])
@@ -604,6 +697,7 @@ class Searcher:
         top = list(by_video.items())[:limit]    # dicts keep first-seen (best clip) order
         dups = self._duplicates(con, [vid for vid, _ in top])
         near = self._possible_duplicates(con, [vid for vid, _ in top])
+        conf = self._confirmed_info(con, [vid for vid, _ in top], query)
 
         results = []
         for vid, rows in top:
@@ -631,6 +725,7 @@ class Searcher:
                 score=best.score, ranks=best.ranks, similarity=best.similarity,
                 translation=c["translation"], subjects=subj.split_subjects(c["subjects"]),
                 tags=tagmod.split_tags(c["tags"]),
+                confirmed=conf.get(vid, (False, []))[0], confirmed_queries=conf.get(vid, (False, []))[1],
                 possible_duplicates=near.get(vid, []),
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
                                       r.score, r.ranks, r.similarity) for r in rest[:MORE_MATCHES]],

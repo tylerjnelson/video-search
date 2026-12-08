@@ -173,6 +173,24 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def _video_ref(con, ref: str) -> int:
+    """Id of the video named by an id or a file name (ConfigError when unknown or ambiguous)."""
+    if ref.isdigit():
+        rows = con.execute("SELECT id FROM videos WHERE id=?", (int(ref),)).fetchall()
+    else:
+        rows = [r for r in con.execute(
+            "SELECT id, path, orig_name, duplicate_of FROM videos ORDER BY id")
+            if ref in (Path(r["path"]).name, r["orig_name"])]
+        originals = [r for r in rows if r["duplicate_of"] is None]
+        rows = originals or rows
+    if not rows:
+        raise ConfigError(f"no video with id or file name {ref!r}")
+    if len(rows) > 1:
+        raise ConfigError(f"{len(rows)} videos are named {ref!r}; use an id: "
+                          + ", ".join(str(r["id"]) for r in rows))
+    return rows[0]["id"]
+
+
 def cmd_tags(args: argparse.Namespace) -> int:
     from . import tags as tagmod
 
@@ -180,21 +198,7 @@ def cmd_tags(args: argparse.Namespace) -> int:
     ensure_folders(cfg)
     con = db.connect(cfg.folders.db_path)
     try:
-        ref = args.video
-        if ref.isdigit():
-            rows = con.execute("SELECT id FROM videos WHERE id=?", (int(ref),)).fetchall()
-        else:
-            rows = [r for r in con.execute(
-                "SELECT id, path, orig_name, duplicate_of FROM videos ORDER BY id")
-                if ref in (Path(r["path"]).name, r["orig_name"])]
-            originals = [r for r in rows if r["duplicate_of"] is None]
-            rows = originals or rows
-        if not rows:
-            raise ConfigError(f"no video with id or file name {ref!r}")
-        if len(rows) > 1:
-            raise ConfigError(f"{len(rows)} videos are named {ref!r}; use an id: "
-                              + ", ".join(str(r["id"]) for r in rows))
-        vid = rows[0]["id"]
+        vid = _video_ref(con, args.video)
         try:
             current = tagmod.get_tags(con, vid) or []
             tags = current
@@ -210,6 +214,27 @@ def cmd_tags(args: argparse.Namespace) -> int:
     finally:
         con.close()
     print(", ".join(tags) if tags else "(no tags)")
+    return 0
+
+
+def cmd_confirmed(args: argparse.Namespace) -> int:
+    from . import confirmed as confmod
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        vid = _video_ref(con, args.video)
+        if args.remove:
+            for q in args.remove:
+                confmod.unconfirm(con, cfg.folders.sidecars, vid, q)
+        items = confmod.list_confirmed(con, vid) or []
+    finally:
+        con.close()
+    for it in items:
+        print(f"{it['query']}\t(saved {it['created_at']})")
+    if not items:
+        print("(no confirmed queries)")
     return 0
 
 
@@ -729,6 +754,12 @@ def build_parser() -> argparse.ArgumentParser:
     tg.add_argument("--add", action="append", metavar="TAG", help="add a tag (repeatable)")
     tg.add_argument("--remove", action="append", metavar="TAG", help="remove a tag (repeatable)")
     tg.set_defaults(func=cmd_tags)
+
+    cf = sub.add_parser("confirmed", help="list a video's confirmed queries (searches saved with "
+                                          "\"this is the video I wanted\"), or remove some")
+    cf.add_argument("video", help="video id or file name")
+    cf.add_argument("--remove", action="append", metavar="QUERY", help="remove a confirmed query (repeatable)")
+    cf.set_defaults(func=cmd_confirmed)
 
     cap = sub.add_parser("caption", help="add missing or out-of-date visual captions to library files")
     cap.add_argument("--limit", type=int, help="max files this run (0 = no limit)")

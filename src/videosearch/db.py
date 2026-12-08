@@ -239,6 +239,22 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE videos ADD COLUMN tags TEXT;
     """,
+    # 8 -> 9: confirmed queries ("this is the video I wanted"). `vec` is the query's float32
+    # embedding (embed.DIMS values), NULL until the searcher has embedded it; `clip_idx` is the
+    # durable reference to the confirmed clip, `clip_id` may go stale when a video is re-ingested.
+    """
+    CREATE TABLE confirmed_queries (
+        id         INTEGER PRIMARY KEY,
+        video_id   INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+        clip_id    INTEGER,
+        clip_idx   INTEGER,
+        query      TEXT    NOT NULL,
+        norm       TEXT    NOT NULL,
+        vec        BLOB,
+        created_at TEXT    NOT NULL,
+        UNIQUE (video_id, norm)
+    );
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)
