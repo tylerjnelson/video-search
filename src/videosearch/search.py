@@ -97,7 +97,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import (actions as actmod, confirmed as confmod, db, embed, names as namesmod, neardup, notes as notemod,
+from . import (actions as actmod, audio, confirmed as confmod, db, embed, names as namesmod, neardup, notes as notemod,
                subjects as subj, tags as tagmod)
 from .config import KEYWORD_MODES
 
@@ -237,6 +237,7 @@ class VideoResult:
     names: list[str] = field(default_factory=list)      # named things of the best clip (model's names, then tagger's characters)
     tags: list[str] = field(default_factory=list)       # the user's manual tags of the video
     notes: str = ""               # the user's free-text notes of the video
+    sound_notes: str = ""         # audio-stage notes of the best clip ("music", "loud; laughter")
     confirmed: bool = False       # the video is confirmed for exactly this query (normal form)
     confirmed_queries: list[str] = field(default_factory=list)   # all queries confirmed for it
     possible_duplicates: list[dict] = field(default_factory=list)  # [{video_id, path, score, pair_id}]
@@ -943,6 +944,7 @@ class Searcher:
                 names=namesmod.combined(c["names"], c["characters"],
                                         drawn=namesmod.looks_drawn(c["caption"], c["subjects"])),
                 tags=tagmod.split_tags(c["tags"]), notes=c["notes"] or "",
+                sound_notes=self._sound_notes(c),
                 confirmed=conf.get(vid, (False, []))[0], confirmed_queries=conf.get(vid, (False, []))[1],
                 possible_duplicates=near.get(vid, []),
                 more_matches=[ClipHit(r.clip_id, info[r.clip_id]["start_s"], info[r.clip_id]["end_s"],
@@ -957,12 +959,21 @@ class Searcher:
             part = clip_ids[i:i + 500]
             q = ",".join("?" * len(part))
             for r in con.execute(
-                    "SELECT c.id, c.video_id, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
+                    "SELECT c.id, c.video_id, c.idx, c.start_s, c.end_s, c.transcript, c.translation, c.ocr_text, "
                     "c.caption, c.subjects, c.actions, c.names, c.characters, c.thumb_path, v.tags, v.notes, v.path, v.sha256, v.speech_lang, v.text_lang FROM clips c "
                     f"JOIN videos v ON v.id=c.video_id WHERE c.id IN ({q}) "
                     "AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0", part):
                 out[r["id"]] = r
         return out
+
+    def _sound_notes(self, c: sqlite3.Row) -> str:
+        """The best clip's audio notes from its sidecar ('' without sidecars or an audio.json)."""
+        if not self.sidecars:
+            return ""
+        try:
+            return audio.load_notes(self.sidecars / c["sha256"]).get(c["idx"], "")
+        except (OSError, ValueError):
+            return ""
 
     @staticmethod
     def _duplicates(con: sqlite3.Connection, video_ids: list[int]) -> dict[int, list[dict]]:

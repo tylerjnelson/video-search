@@ -102,6 +102,20 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     assert plain["clip_id"] == lib.c0 and plain["snippet"] == "the quick brown fox"
 
 
+def test_search_and_file_cards_carry_the_sound_notes(cfg, lib):
+    side = cfg.folders.sidecars / "sha-a.mp4"
+    (side / "audio.json").write_text(
+        '{"clips": {"0": {"notes": "excited speech in English; loud"}, "1": {"notes": "music"}}}')
+    client, _ = make_client(cfg)
+    top = client.get("/api/search", params={"q": "quick brown fox", "all": 1}).json()["results"][0]
+    assert top["clip_id"] == lib.c0 and top["sound_notes"] == "excited speech in English; loud"
+    other = {r["video_id"]: r for r in client.get(
+        "/api/search", params={"q": "guten tag", "all": 1}).json()["results"]}
+    assert other[lib.b]["sound_notes"] == ""                   # no audio.json: empty
+    group = client.get("/api/duplicates").json()["groups"][0]
+    assert group["original"]["sound_notes"] == "excited speech in English; loud"   # first clip
+
+
 def test_search_returns_the_english_translation_of_the_clip(cfg, lib):
     con = db.connect(cfg.folders.db_path)
     con.execute("UPDATE clips SET translation='good day everyone' WHERE id=?", (lib.c2,))

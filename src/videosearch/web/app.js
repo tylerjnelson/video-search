@@ -458,6 +458,7 @@
       if (r.caption) body.appendChild(h("p", { class: "caption" }, r.caption));
       if (r.snippet) body.appendChild(highlightEl("p", "snippet", r.snippet));
     }
+    if (r.sound_notes) body.appendChild(h("p", { class: "sound-notes muted small", title: "Sound notes" }, "\uD83D\uDD0A " + r.sound_notes));
     if (r.translation) body.appendChild(h("p", { class: "translation muted small" }, "English: " + r.translation));
     if (r.subjects && r.subjects.length) {
       var tags = h("p", { class: "subject-tags" });
@@ -658,6 +659,7 @@
     }
     return h("div", { class: "dupitem nearitem filecard" }, media, title,
       h("div", { class: "muted small" }, videoInfo(v)),
+      v.sound_notes ? h("p", { class: "sound-notes muted small", title: "Sound notes" }, "\uD83D\uDD0A " + v.sound_notes) : null,
       h("div", { class: "pathline" }, v.windows_path || v.path), own.view, editRow,
       o.note, actions);
   }

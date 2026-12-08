@@ -39,7 +39,7 @@ from .config import Config
 from .inbox import scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
-from . import confirmed as confmod, groups, manage, neardup, notes as notemod, tags as tagmod
+from . import audio, confirmed as confmod, groups, manage, neardup, notes as notemod, tags as tagmod
 from .rescan import rescan
 from .search import RRF_K, Searcher
 from .winopen import Launcher, LaunchError, display_path
@@ -635,13 +635,20 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             (video_id,)).fetchone()
         # A duplicate record has no clips of its own: its original's (same content) stand in.
         clip = con.execute(
-            "SELECT c.id, c.thumb_path FROM clips c JOIN videos cv ON cv.id = c.video_id "
+            "SELECT c.id, c.idx, c.thumb_path, cv.sha256 FROM clips c JOIN videos cv ON cv.id = c.video_id "
             "WHERE cv.sha256 = (SELECT sha256 FROM videos WHERE id=?) "
             "ORDER BY c.video_id, c.idx LIMIT 1", (video_id,)).fetchone()
+        sound = ""
+        if clip:
+            try:
+                sound = audio.load_notes(cfg.folders.sidecars / clip["sha256"]).get(clip["idx"], "")
+            except (OSError, ValueError):
+                pass
         return {"video_id": v["id"], "file_name": Path(v["path"]).name, "path": v["path"],
                 "windows_path": display_path(v["path"]),
                 "duration": v["duration"], "width": v["width"], "height": v["height"],
                 "size": v["size"], "tags": tagmod.split_tags(v["tags"]), "notes": v["notes"] or "",
+                "sound_notes": sound,
                 "video_url": f"/api/video/{v['id']}?v={media_tag(v['sha256'])}",
                 "thumbnail": (f"/api/thumb/{clip['id']}?v={media_tag(v['sha256'])}"
                               if clip and clip["thumb_path"] else None)}
