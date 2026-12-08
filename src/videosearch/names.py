@@ -81,6 +81,19 @@ def summarise_characters(per_frame: dict[str, list[float]]) -> tuple[dict[str, d
     return stored, kept
 
 
+# The tagger is trained on drawn images and can name a character for a real person in a similar
+# outfit. The search uses its characters only when the clip's caption or subjects say the footage is drawn,
+# animated or a game ("character" covers the captioner's "anime character" / "cartoon
+# character" wording).
+_DRAWN = re.compile(r"\b(anime|animat\w*|cartoon\w*|games?|gameplay|drawn|drawings?|"
+                    r"illustrat\w*|comics?|manga|characters?|sprites?)\b", re.I)
+
+
+def looks_drawn(caption: str | None, subjects: str | None) -> bool:
+    """True when the clip's caption or subjects describe drawn, animated or game footage."""
+    return bool(_DRAWN.search(f"{caption or ''} {subjects or ''}"))
+
+
 def characters_from_tags(kept: list[str]) -> list[str]:
     """The deduplicated search names of the kept tags, in order."""
     out: list[str] = []
@@ -254,10 +267,11 @@ def split_entries(stored: str | None) -> list[str]:
     return [e.strip() for e in (stored or "").split(",") if e.strip()]
 
 
-def combined(names: str | None, characters: str | None) -> list[str]:
-    """The entries of both columns for display and matching, without duplicates."""
+def combined(names: str | None, characters: str | None, drawn: bool = True) -> list[str]:
+    """The entries of both columns for display and matching, without duplicates. The tagger's
+    characters count only when `drawn` (see `looks_drawn`)."""
     out: list[str] = []
-    for entry in split_entries(names) + split_entries(characters):
+    for entry in split_entries(names) + (split_entries(characters) if drawn else []):
         if entry not in out:
             out.append(entry)
     return out

@@ -530,15 +530,17 @@ class Searcher:
         # Pre-filter on the query words; `_` is a LIKE wildcard in a word, which only widens it.
         where = " OR ".join("c.names LIKE ? OR c.characters LIKE ?" for _ in probe)
         args: list = [f"%{w}%" for w in probe for _ in range(2)]
-        sql = ("SELECT c.id, c.names, c.characters FROM clips c JOIN videos v ON v.id = c.video_id "
+        sql = ("SELECT c.id, c.names, c.characters, c.caption, c.subjects FROM clips c JOIN videos v ON v.id = c.video_id "
                f"WHERE ({where}) AND v.status='done' AND v.duplicate_of IS NULL AND v.missing=0")
         if lang:
             sql += " AND (lower(v.speech_lang) = ? OR lower(v.text_lang) = ?)"
             args += [lang.lower()] * 2
         hits: list[tuple[tuple, int]] = []
         full_ids: set[int] = set()
-        for cid, stored_names, stored_chars in con.execute(sql, args):
-            m = namesmod.match_entries(namesmod.combined(stored_names, stored_chars), qwords, STOPWORDS)
+        for cid, stored_names, stored_chars, caption, subjects in con.execute(sql, args):
+            entries = namesmod.combined(stored_names, stored_chars,
+                                        drawn=namesmod.looks_drawn(caption, subjects))
+            m = namesmod.match_entries(entries, qwords, STOPWORDS)
             if m:
                 hits.append((namesmod.rank_key(m), cid))
                 if m.full:
@@ -827,7 +829,8 @@ class Searcher:
                 score=best.score, ranks=best.ranks, similarity=best.similarity,
                 translation=c["translation"], subjects=subj.split_subjects(c["subjects"]),
                 actions=actmod.split_actions(c["actions"]),
-                names=namesmod.combined(c["names"], c["characters"]),
+                names=namesmod.combined(c["names"], c["characters"],
+                                        drawn=namesmod.looks_drawn(c["caption"], c["subjects"])),
                 tags=tagmod.split_tags(c["tags"]),
                 confirmed=conf.get(vid, (False, []))[0], confirmed_queries=conf.get(vid, (False, []))[1],
                 possible_duplicates=near.get(vid, []),

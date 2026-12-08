@@ -102,6 +102,22 @@ def test_storage_helpers():
     assert names.split_entries(None) == [] and names.split_entries("") == []
     assert names.combined("zorblat, flarn logo", "zorblat, quux quest") == ["zorblat", "flarn logo", "quux quest"]
     assert names.combined(None, None) == []
+    assert names.combined("flarn logo", "zorblat", drawn=False) == ["flarn logo"]     # tagger needs drawn footage
+
+
+@pytest.mark.parametrize("caption, subjects, drawn", [
+    ("An anime girl waves at the camera.", "girl", True),
+    ("A man walks along a bridge at night.", "anime character", True),
+    ("Gameplay footage of a race.", None, True),
+    ("An animated short about a zorblat.", "", True),
+    ("A cartoon dog jumps.", "dog", True),
+    ("A man walks along a bridge at night.", "man, bridge, road", False),
+    ("People dance in a crowd.", "man, woman, dance", False),
+    (None, None, False),
+    ("A gamer's desk.", "desk", False),                                                # whole words only
+])
+def test_looks_drawn(caption, subjects, drawn):
+    assert names.looks_drawn(caption, subjects) is drawn
 
 
 # ------------------------------------------------------------------ matching
@@ -340,7 +356,11 @@ def test_command_stops_before_names_when_characters_stopped(config_file, monkeyp
 # ------------------------------------------------------------------ retriever
 
 def with_names(con, cid, names_text=None, characters=None):
+    """Store names and characters; a clip given characters is described as drawn footage, as
+    the search uses the tagger's characters only there."""
     con.execute("UPDATE clips SET names=?, characters=? WHERE id=?", (names_text, characters, cid))
+    if characters:
+        con.execute("UPDATE clips SET subjects='anime character' WHERE id=?", (cid,))
 
 
 def weak_clip(con, name="b.mp4", **kw):
@@ -404,6 +424,18 @@ def test_names_ranking_orders_full_then_count_then_words(con):
     assert s._names_ranking(con, "zorblat quux quest", "fr") == ([], set())          # language filter
 
 
+def test_tagger_characters_count_only_on_drawn_footage(con):
+    drawn = weak_clip(con, "a.mp4")
+    real = weak_clip(con, "b.mp4")
+    con.execute("UPDATE clips SET characters='zorblat', subjects='anime character' WHERE id=?", (drawn,))
+    con.execute("UPDATE clips SET characters='zorblat', names='flarn', subjects='man, bridge', "
+                "caption='A man walks across a bridge.' WHERE id=?", (real,))
+    s = Searcher(con, keyword_mode="never")
+    assert s._names_ranking(con, "zorblat", None)[0] == [drawn]
+    shown = {r.clip_id: r for r in s.search("zorblat flarn", all_matches=True)}
+    assert shown[drawn].names == ["zorblat"] and shown[real].names == ["flarn"]
+
+
 def test_names_hit_only_for_visible_videos_and_null_ignored(con):
     orig = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="y1", transcript="aaa")
     dup = add_clip(con, add_video(con, "b.mp4", duplicate_of=1), 0, vec_text="y1", transcript="bbb")
@@ -441,7 +473,8 @@ def test_default_weight_and_merge_includes_names(con):
 
 def test_search_api_returns_names_and_the_factor(cfg, lib):          # noqa: F811
     con = db.connect(cfg.folders.db_path)
-    con.execute("UPDATE clips SET names='zorblat quux', characters='zorblat' WHERE id=?", (lib.c0,))
+    con.execute("UPDATE clips SET names='zorblat quux', characters='zorblat', "
+                "subjects='anime character' WHERE id=?", (lib.c0,))
     con.commit()
     con.close()
     client, _ = make_client(cfg)
