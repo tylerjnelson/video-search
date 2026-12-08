@@ -137,7 +137,7 @@
 
   var PREVIEW_VOLUME = 0.4;
   var FACTOR_NAMES = { vector: "picture match", keyword: "words", subject: "subject",
-    tag: "your tag", confirmed: "you confirmed", action: "action" };
+    tag: "your tag", confirmed: "you confirmed", action: "action", names: "name" };
   var activePreview = null;   // only one preview plays at a time
 
   function makePreview(r, startAt) {
@@ -413,6 +413,17 @@
       var acts = h("p", { class: "action-tags" });
       r.actions.forEach(function (t) { acts.appendChild(h("span", { class: "action-tag" }, t)); });
       body.appendChild(acts);
+    }
+    if (r.names && r.names.length) {
+      var named = h("p", { class: "name-tags", title: "Recognised names" });
+      var seen = {};
+      r.names.forEach(function (t) {
+        var key = String(t).toLowerCase();
+        if (seen[key]) return;
+        seen[key] = true;
+        named.appendChild(h("span", { class: "name-tag" }, t));
+      });
+      body.appendChild(named);
     }
     body.appendChild(makeTagEditor(r.video_id, r.tags));
 

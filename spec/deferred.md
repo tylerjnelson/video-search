@@ -74,13 +74,22 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - **Shot detection quality.** PySceneDetect's adaptive detector is used as is; a stronger detector (TransNetV2) was kept as a fallback in case cuts turn out poor on real content.
 - **Speech models.** Word-level speaker labels (a WhisperX style pipeline) were left out.
 
-## 6. Scale, if the library grows very large
+## 6. Learning from examples
+
+Not started. The names stages recognise only what their two models already know; anything else (a character, person or object that is specific to the library) can only be named by hand with a manual tag. Two ways to spread such a name over the library:
+
+- **Suggest a user tag on look-alike clips.** When a user tags a video (or confirms a clip), compare that clip's frame vectors with the other clips' vectors and offer the same tag on clips that are close enough, to be accepted or rejected one by one. Needs a similarity threshold tuned on real data and a place in the page for the suggestions; accepted tags would be stored like any manual tag.
+- **Face grouping.** Detect and embed faces per clip, cluster them into anonymous groups, and let naming one face cluster name it everywhere (a name per cluster, applied to every clip in it). Needs a face model with a suitable licence, a cluster store that survives re-ingest, and a way to merge and split clusters.
+
+Both would feed the existing `names` retriever (or the tag retriever) rather than add a new one.
+
+## 7. Scale, if the library grows very large
 
 - Brute-force cosine over an in-RAM matrix is fine at tens of thousands of clips. Beyond roughly a million clips, or if queries get slow, switch to an approximate index (for example FAISS HNSW) behind the same `Searcher` interface.
 - The larger 8B embedding model does not fit in bf16 within a 16 GB VRAM budget; only revisit with 8-bit quantisation.
 - Model churn: new embedders appear often. Sidecars and per-stage versions make swapping cheap (`videosearch upgrade` redoes only the stages that changed), but a swap has not been exercised.
 
-## 7. Removed, not planned
+## 8. Removed, not planned
 
 - **Playlist export** (a `.m3u8` download, "Open as playlist" from results and `search --m3u`) was built and then removed: the page is used to find and open single videos, so a play-all queue added buttons and an API without a use. It can be recovered from the version history.
 - **Native Windows or tray application.** The browser page covers all controls. Revisit only if the browser flow feels lacking.

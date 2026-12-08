@@ -261,6 +261,13 @@ MIGRATIONS: list[str] = [
     ALTER TABLE clips ADD COLUMN actions TEXT;
     ALTER TABLE clips ADD COLUMN mouth INTEGER;
     """,
+    # 10 -> 11: named things per clip: `names` (a vision model's answer: characters, people,
+    # games, shows, brands, "x, y" joined by ", ") and `characters` (the image tagger's character
+    # tags as search names). NULL = the stage has not run. Not in the keyword indexes.
+    """
+    ALTER TABLE clips ADD COLUMN names TEXT;
+    ALTER TABLE clips ADD COLUMN characters TEXT;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

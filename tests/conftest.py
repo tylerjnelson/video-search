@@ -210,3 +210,45 @@ def fake_tagger(monkeypatch):
     fake = FakeTagger()
     monkeypatch.setattr("videosearch.audio.load_tagger", lambda device="cuda": fake)
     return fake
+
+
+class FakeCharacterTagger:
+    """Stands in for the character tagger: the same per-frame probabilities for every clip."""
+
+    def __init__(self, probs=None):
+        # one tag clearly there (kept), one only suggested (stored, not kept)
+        self.probs = {"zorblat_(quux_quest)": [0.95, 0.9, 0.4], "flarn_(quux_quest)": [0.6, 0.55, 0.1]} \
+            if probs is None else probs
+        self.calls = []  # number of frames per clip
+
+    def tag(self, images):
+        self.calls.append(len(images))
+        return {k: list(v) for k, v in self.probs.items()}
+
+
+@pytest.fixture(autouse=True)
+def fake_character_tagger(monkeypatch):
+    """Default stages get a fake character tagger; tests can change its output."""
+    fake = FakeCharacterTagger()
+    monkeypatch.setattr("videosearch.names.load_tagger", lambda device="cuda": fake)
+    return fake
+
+
+class FakeNamer:
+    """Stands in for the names model: the same reply for every clip."""
+
+    def __init__(self, reply="Zorblat from Quux Quest, Flarn logo"):
+        self.reply = reply
+        self.calls = []  # number of frames per clip
+
+    def name(self, images, prompt=None, max_new_tokens=None):
+        self.calls.append(len(images))
+        return self.reply
+
+
+@pytest.fixture(autouse=True)
+def fake_namer(monkeypatch):
+    """Default stages get a fake names model; tests can change its reply."""
+    fake = FakeNamer()
+    monkeypatch.setattr("videosearch.names.load_namer", lambda device="cuda": fake)
+    return fake

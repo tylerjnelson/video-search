@@ -8,7 +8,7 @@ Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (translate, audio, caption, subjects, actions, embed) can be back-filled on files
+changed after files were ingested (translate, audio, caption, subjects, actions, characters, names, embed) can be back-filled on files
 already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
@@ -33,7 +33,8 @@ from typing import Callable
 
 import numpy as np
 
-from . import actions, audio, caption, confirmed, db, embed, frames, groups, neardup, ocr, segment, subjects, tags, transcribe
+from . import (actions, audio, caption, confirmed, db, embed, frames, groups, names, neardup, ocr, segment,
+               subjects, tags, transcribe)
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -505,6 +506,91 @@ class ActionsStage(Stage):
         log.debug("actions %s: %d clip(s)", video.path.name, len(out))
 
 
+class CharactersStage(Stage):
+    """Characters recognised in each clip; writes `characters.json` and `clips.characters`.
+
+    An image tagger scores eight frames per clip; a character tag is kept when its best frame
+    reaches `names.CHARACTER_MIN`. The sidecar also holds every tag at or above `names.STORE_MIN`
+    with its best probability and frame count, so the threshold can change without a rerun.
+    Feeds the search's names retriever, not the embedding text.
+    """
+
+    name = "characters"
+    version = "1"
+    backfillable = True
+    needs = ("segment",)
+    model_group = "tagger"
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def load(self) -> None:
+        self.model = (self._factory or names.load_tagger)()
+
+    def unload(self) -> None:
+        self.model = None
+        _free_gpu()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        out, rows = {}, []
+        for idx, start, end in _clips(con, video.id):
+            stored, kept = names.summarise_characters(
+                names.characters_clip(self.model, video.path, start, end))
+            found = names.characters_from_tags(kept)
+            out[str(idx)] = {"tags": stored, "kept": kept, "characters": found}
+            rows.append((names.join_entries(found), video.id, idx))
+        write_json(video.sidecars / "characters.json", {
+            "version": self.version, "model": names.TAGGER_MODEL, "frames": names.TAGGER_FRAMES,
+            "frame_max_side": names.TAGGER_MAX_SIDE, "character_min": names.CHARACTER_MIN,
+            "store_min": names.STORE_MIN, "clips": out,
+        })
+        con.executemany("UPDATE clips SET characters=? WHERE video_id=? AND idx=?", rows)
+        log.debug("characters %s: %d clip(s)", video.path.name, len(out))
+
+
+class NamesStage(Stage):
+    """Named things (characters, people, games, shows, brands, logos) in each clip; writes
+    `names.json` and `clips.names`.
+
+    A vision-language model sees three still frames per clip and names what it is sure of;
+    the reply is cleaned by `names.parse_reply`. Feeds the search's names retriever, not the
+    embedding text.
+    """
+
+    name = "names"
+    version = "1"
+    backfillable = True
+    needs = ("segment",)
+    model_group = "namer"
+
+    def __init__(self, model_factory=None):
+        self._factory = model_factory
+        self.model = None
+
+    def load(self) -> None:
+        self.model = (self._factory or names.load_namer)()
+
+    def unload(self) -> None:
+        self.model = None
+        _free_gpu()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        out, rows = {}, []
+        for idx, start, end in _clips(con, video.id):
+            raw = names.names_clip(self.model, video.path, start, end)
+            found = names.parse_reply(raw)
+            out[str(idx)] = {"raw": raw, "names": found}
+            rows.append((names.join_entries(found), video.id, idx))
+        write_json(video.sidecars / "names.json", {
+            "version": self.version, "model": names.NAMER_MODEL, "frames": names.NAMER_FRAMES,
+            "frame_max_side": names.NAMER_MAX_SIDE, "max_new_tokens": names.NAMER_MAX_NEW_TOKENS,
+            "prompt": names.NAMES_PROMPT, "clips": out,
+        })
+        con.executemany("UPDATE clips SET names=? WHERE video_id=? AND idx=?", rows)
+        log.debug("names %s: %d clip(s)", video.path.name, len(out))
+
+
 class EmbedStage(Stage):
     """One vector per clip from its frames plus the clip's text (`embed.clip_text`).
 
@@ -565,10 +651,11 @@ def default_stages() -> list[Stage]:
     # so it comes last.
     # Subjects and actions follow the captions so the captioner model stays loaded for all three;
     # actions come after transcription, segmentation and audio, whose output they use.
+    # Characters and names each load their own model, so they follow the captioner stages.
     shared = _SharedModel()
     return [ProbeStage(), TranscribeStage(), SegmentStage(), TranslateStage(), OcrStage(), ThumbStage(),
             AudioStage(), CaptionStage(shared=shared), SubjectsStage(shared=shared),
-            ActionsStage(shared=shared), EmbedStage()]
+            ActionsStage(shared=shared), CharactersStage(), NamesStage(), EmbedStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -1135,7 +1222,7 @@ class Ingest:
 
     def upgrade(self, limit: int | None = None) -> UpgradeResult:
         """Bring library files up to date: run every out-of-date back-fillable stage, in
-        pipeline order (translate, audio, caption, subjects, actions, embed), on the first `limit` out-of-date files.
+        pipeline order (translate, audio, caption, subjects, actions, characters, names, embed), on the first `limit` out-of-date files.
 
         Each model loads once per stage. A file where a stage failed skips its later stages
         (they would build on stale output) and is tried again on the next upgrade."""

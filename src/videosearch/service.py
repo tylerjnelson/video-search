@@ -117,7 +117,7 @@ class JobManager:
 
     def start(self, kind: str, *, limit: int | None, until: float | None = None,
               full: bool = False) -> dict:
-        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "subjects", "actions", "audio" or "translate"); raises `JobBusy`."""
+        """Start `kind` ("ingest", "upgrade", "rescan", "neardup", "regroup", "embed", "caption", "subjects", "actions", "characters", "names", "audio" or "translate"); raises `JobBusy`."""
         with self._lock:
             if self._job is not None:
                 raise JobBusy(f"a {self._job['kind']} job is already running")
@@ -267,7 +267,7 @@ class ConfirmBody(BaseModel):
 
 
 class BackfillOptions(_Options):
-    stage: Literal["embed", "caption", "subjects", "actions", "audio", "translate"]
+    stage: Literal["embed", "caption", "subjects", "actions", "characters", "names", "audio", "translate"]
 
 
 # --------------------------------------------------------------------------- app
@@ -766,6 +766,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                             "caption": {"videos": len(stale.get("caption", []))},
                             "subjects": {"videos": len(stale.get("subjects", []))},
                             "actions": {"videos": len(stale.get("actions", []))},
+                            "characters": {"videos": len(stale.get("characters", []))},
+                            "names": {"videos": len(stale.get("names", []))},
                             "embed": {"videos": len(embed_ids), "clips": clips_no_vec},
                             "videos": len(every)},
             "model": {"loaded": searcher.loaded, "device": searcher.device},

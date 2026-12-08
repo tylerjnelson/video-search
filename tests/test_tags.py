@@ -88,7 +88,7 @@ def test_migration_adds_tags_column_to_v7_database(tmp_path: Path):
     raw.commit()
     raw.close()
     con = db.connect(path)
-    assert db.schema_version(con) == db.SCHEMA_VERSION == 10
+    assert db.schema_version(con) == db.SCHEMA_VERSION
     assert con.execute("SELECT tags FROM videos").fetchone()[0] is None
     con.close()
 

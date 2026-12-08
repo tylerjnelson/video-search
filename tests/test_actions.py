@@ -170,14 +170,14 @@ def test_migration_adds_actions_and_mouth_columns(tmp_path):
     raw = sqlite3.connect(path, isolation_level=None)
     raw.enable_load_extension(True)
     sqlite_vec.load(raw)
-    for version in range(db.SCHEMA_VERSION - 1):
+    for version in range(9):                       # a database from before the actions columns
         raw.executescript(f"BEGIN;\n{db.MIGRATIONS[version]}\nPRAGMA user_version = {version + 1};\nCOMMIT;")
     raw.execute("INSERT INTO videos(sha256, path, orig_name, size, mtime) VALUES ('s', 'p', 'n.mp4', 1, 0)")
     raw.execute("INSERT INTO clips(video_id, idx, start_s, end_s, caption) VALUES (1, 0, 0, 1, 'a red box')")
     raw.close()
 
     con = db.connect(path)
-    assert db.schema_version(con) == db.SCHEMA_VERSION == 10
+    assert db.schema_version(con) == db.SCHEMA_VERSION
     cols = {r[1] for r in con.execute("PRAGMA table_info(clips)")}
     assert {"actions", "mouth"} <= cols
     assert tuple(con.execute("SELECT actions, mouth FROM clips").fetchone()) == (None, None)
@@ -193,7 +193,7 @@ def test_stage_is_registered_after_subjects_and_after_its_inputs():
     stages = default_stages()
     names = [s.name for s in stages]
     by = {s.name: s for s in stages}
-    assert names.index("subjects") + 1 == names.index("actions") == names.index("embed") - 1
+    assert names.index("subjects") + 1 == names.index("actions") == names.index("embed") - 3
     for dep in ("transcribe", "segment", "audio"):
         assert names.index(dep) < names.index("actions")
     assert by["actions"].backfillable and by["actions"].version == "1"

@@ -148,12 +148,12 @@ def test_rrf_scores_weights_and_order(con):
     s = Searcher(con)
     rows = s._merge([1, 2, 3], [3, 4], [])
     by = {r.clip_id: r for r in rows}
-    assert s.weights == {"vector": 1.0, "keyword": 0.5, "subject": 0.8, "action": 0.8, "tag": 1.5, "confirmed": 2.0}   # meaning first, words as a boost
+    assert s.weights == {"vector": 1.0, "keyword": 0.5, "subject": 0.8, "action": 0.8, "names": 1.2, "tag": 1.5, "confirmed": 2.0}   # meaning first, words as a boost
     assert by[3].score == pytest.approx(1 / 63 + 0.5 / 61)        # in both lists
     assert by[1].score == pytest.approx(1 / 61)
     assert by[4].score == pytest.approx(0.5 / 62)                 # keyword rank 2
     assert [r.clip_id for r in rows] == [3, 1, 2, 4]              # a strong word match boosts
-    assert by[3].ranks == {"vector": 3, "keyword": 1, "word": 1, "trigram": None, "subject": None, "action": None, "tag": None, "confirmed": None}
+    assert by[3].ranks == {"vector": 3, "keyword": 1, "word": 1, "trigram": None, "subject": None, "action": None, "names": None, "tag": None, "confirmed": None}
 
     s.weights = {"vector": 1.0, "keyword": 1.0}
     assert {r.clip_id: r.score for r in s._merge([1, 2, 3], [3, 4], [])}[3] == pytest.approx(1 / 63 + 1 / 61)
@@ -318,7 +318,7 @@ def test_similarity_is_exposed(con):
 def test_config_defaults_and_searcher_from_config(config_file):
     cfg = load_config(config_file)
     s = Searcher.from_config(cfg, device="cpu")
-    assert (s.min_similarity, s.margin, s.weights) == (0.30, 0.12, {"vector": 1.0, "keyword": 0.5, "subject": 0.8, "action": 0.8, "tag": 1.5, "confirmed": 2.0})
+    assert (s.min_similarity, s.margin, s.weights) == (0.30, 0.12, {"vector": 1.0, "keyword": 0.5, "subject": 0.8, "action": 0.8, "names": 1.2, "tag": 1.5, "confirmed": 2.0})
     assert cfg.search.keyword_mode == "quoted" and s.keyword_mode == "quoted"   # meaning first
 
 

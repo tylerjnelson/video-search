@@ -85,7 +85,7 @@ def test_migration_adds_table_to_v8_database(tmp_path: Path):
     raw.commit()
     raw.close()
     con = db.connect(path)
-    assert db.schema_version(con) == db.SCHEMA_VERSION == 10
+    assert db.schema_version(con) == db.SCHEMA_VERSION
     assert con.execute("SELECT COUNT(*) FROM confirmed_queries").fetchone()[0] == 0
     con.execute("INSERT INTO confirmed_queries(video_id, query, norm, created_at) VALUES (1,'q','q','t')")
     with pytest.raises(sqlite3.IntegrityError):                 # unique (video, norm)
