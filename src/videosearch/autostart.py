@@ -11,7 +11,7 @@ Two parts.
   Startup folder runs `conhost.exe --headless wsl.exe -d "<distro>" --exec sleep infinity`
   (no console window, no admin rights, no script file). It is created only if no Startup
   shortcut keeping the distro running exists, and `remove` leaves it alone unless asked,
-  since other WSL services may rely on it. It can also be made by hand (see the README,
+  since other WSL services may rely on it. It can also be made by hand (see docs/setup.md,
   Autostart section).
 
 Only the web service starts: no ingest, and no model is loaded until the first search.
@@ -235,7 +235,7 @@ class Autostart:
         if startup is None:
             self.say("WSL itself is not started at Windows login by this; use "
                      "`autostart install --wsl-at-login` or make the shortcut by hand "
-                     "(see the README, Autostart section)")
+                     "(see docs/setup.md, Autostart)")
             return
 
         lnk = startup / LNK_NAME

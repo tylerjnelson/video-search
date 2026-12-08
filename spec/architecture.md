@@ -1,6 +1,6 @@
 # Architecture
 
-How the code works today. Setup and usage are in the [README](../README.md); work that is not done is in [`deferred.md`](deferred.md); the original plan and its measurement log are archived in [`archive/build-plan.md`](archive/build-plan.md).
+How the code works today. Setup is in [`docs/setup.md`](../docs/setup.md) and usage in the [README](../README.md); work that is not done is in [`deferred.md`](deferred.md); the original plan and its measurement log are archived in [`archive/build-plan.md`](archive/build-plan.md).
 
 ## 1. Purpose
 
