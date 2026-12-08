@@ -41,7 +41,7 @@ from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
 from . import confirmed as confmod, groups, manage, neardup, tags as tagmod
 from .rescan import rescan
-from .search import Searcher
+from .search import RRF_K, Searcher
 from .winopen import Launcher, LaunchError, display_path
 
 log = logging.getLogger(__name__)
@@ -440,7 +440,8 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             out.append(d)
         timings = {k: round(v * 1000, 1) for k, v in searcher.timings.items()}
         return {"query": q, "lang": lang, "device": searcher.device, "timings_ms": timings,
-                "all": all, "hidden": searcher.hidden, "results": out}
+                "all": all, "hidden": searcher.hidden,
+                "weights": dict(searcher.weights), "rrf_k": RRF_K, "results": out}
 
     # ---- manual tags
 

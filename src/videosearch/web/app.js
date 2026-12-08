@@ -135,6 +135,9 @@
 
   // ------------------------------------------------------------------ preview
 
+  var PREVIEW_VOLUME = 0.4;
+  var FACTOR_NAMES = { vector: "picture match", keyword: "words", subject: "subject",
+    tag: "your tag", confirmed: "you confirmed", action: "action" };
   var activePreview = null;   // only one preview plays at a time
 
   function makePreview(r, startAt) {
@@ -191,7 +194,8 @@
       activePreview = api_;
       if (!st.video) {
         var v = h("video", { preload: "auto", playsinline: true });
-        v.muted = true;
+        v.muted = true;          // hover previews are silent; pinning unmutes
+        v.volume = PREVIEW_VOLUME;
         v.addEventListener("error", fail);
         v.addEventListener("loadedmetadata", function () { if (v.videoWidth === 0) fail(); });
         v.addEventListener("click", function () { if (!st.pinned) pin(); });
@@ -333,7 +337,32 @@
     return el;
   }
 
-  function renderResult(r, query) {
+  /* The retrievers that found result r, strongest contribution first. Weights and the RRF
+     constant come from the server (fusion = {weights, rrf_k}). */
+  function factorsOf(r, query, fusion) {
+    var weights = fusion.weights || {}, k = fusion.rrf_k || 60, ranks = r.ranks || {};
+    var q = String(query || "").toLowerCase();
+    var out = [];
+    Object.keys(FACTOR_NAMES).forEach(function (key) {
+      var rank = ranks[key];
+      if (rank == null || weights[key] == null) return;
+      var part = weights[key] / (k + rank);
+      var pct = r.score > 0 ? Math.round(100 * part / r.score) : 0;
+      var name = FACTOR_NAMES[key], label = name;
+      var detail = name + " ";
+      if (key === "vector" && r.similarity != null) detail += Number(r.similarity).toFixed(2) + " ";
+      detail += "(rank " + rank + ") " + pct + "%";
+      if (key === "subject") {
+        var hit = (r.subjects || []).filter(function (s) { return q.indexOf(String(s).toLowerCase()) >= 0; })[0];
+        if (hit) label = "subject: " + hit;
+      }
+      out.push({ part: part, label: label, detail: detail });
+    });
+    out.sort(function (a, b) { return b.part - a.part; });
+    return out;
+  }
+
+  function renderResult(r, query, topScore, fusion) {
     var preview = makePreview(r, r.start);
     var title = h("div", { class: "title" },
       h("span", { class: "fname" }, r.file_name),
@@ -355,9 +384,15 @@
           return (d.file_name || d.windows_path || d.path) + " (similarity " + Number(d.score).toFixed(2) + ")";
         }).join(", ") }, "Possible duplicate" + (near.length > 1 ? " ×" + near.length : "")));
     }
-    var sim = r.similarity == null ? "match –" : "match " + Number(r.similarity).toFixed(2);
-    meta.appendChild(h("span", { class: "score", title: "Cosine similarity of the query and this clip (rank score " +
-      Number(r.score).toFixed(4) + ")" }, sim));
+    var f = factorsOf(r, query, fusion || {});
+    var overall = topScore > 0 ? Math.round(100 * r.score / topScore) : 0;
+    if (f.length) {
+      meta.appendChild(h("span", { class: "found-by", title: "Which searches found this video" },
+        "found by " + f.map(function (x) { return x.label; }).join(", ")));
+    }
+    meta.appendChild(h("span", { class: "score", title: f.length
+      ? f.map(function (x) { return x.detail; }).join(" \u00b7 ")
+      : "Overall score relative to the top result" }, "score " + overall));
 
     var body = h("div", { class: "body" }, title, meta);
     // A snippet cut from the caption would repeat it: show the caption once, highlighted.
@@ -460,7 +495,9 @@
         ? res.length + " video" + (res.length === 1 ? "" : "s") + " · " +
           Math.round((data.timings_ms && data.timings_ms.total) || 0) + " ms (" + data.device + ")"
         : (p.all || !data.hidden ? "No matches." : "No good matches.");
-      res.forEach(function (r) { out.appendChild(renderResult(r, data.query)); });
+      var topScore = res.reduce(function (m, r) { return Math.max(m, r.score || 0); }, 0);
+      var fusion = { weights: data.weights, rrf_k: data.rrf_k };
+      res.forEach(function (r) { out.appendChild(renderResult(r, data.query, topScore, fusion)); });
       if (!p.all && data.hidden) {
         out.appendChild(h("p", { class: "empty" },
           res.length ? "Weaker matches are hidden. " : "Nothing matched well. ",

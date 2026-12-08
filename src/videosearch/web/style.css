@@ -80,6 +80,7 @@ mark { background: var(--mark); color: var(--mark-text); border-radius: 2px; pad
 .badge-dup { color: var(--warn); border-color: var(--warn); }
 .badge-near { color: var(--accent); border-color: var(--accent); border-style: dashed; }
 .badge-live { color: var(--accent-text); background: var(--accent); border-color: var(--accent); margin-left: .25rem; }
+.found-by { font-size: .75rem; opacity: .7; }
 .score { font-size: .75rem; opacity: .7; margin-left: auto; font-variant-numeric: tabular-nums; }
 .actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .4rem; }
 .msg { min-height: 1.3em; margin: .3rem 0 0; font-size: .85rem; }

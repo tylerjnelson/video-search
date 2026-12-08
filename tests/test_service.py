@@ -81,6 +81,8 @@ def test_search_json_shape_and_thumbnail_url(cfg, lib):
     body = r.json()
     assert body["query"] == '"quick brown fox"' and body["device"] == "cuda"
     assert set(body["timings_ms"]) >= {"vector", "keyword", "total"}
+    assert body["rrf_k"] == 60
+    assert set(body["weights"]) >= {"vector", "keyword", "subject", "tag", "confirmed", "action"}
     top = body["results"][0]
     assert top["video_id"] == lib.a and top["clip_id"] == lib.c0
     assert top["thumbnail"].startswith(f"/api/thumb/{lib.c0}?v=")          # a URL, never a filesystem path
