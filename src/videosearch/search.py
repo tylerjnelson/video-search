@@ -46,7 +46,8 @@ candidate clips). A clip matching one word of a long query gets no keyword credi
 
 A subject hit is exact (the stored subject, or the last word of a longer one such as "black
 cat", equals the canonical term) and needs no coverage gate. It is fused with weight
-`DEFAULT_WEIGHTS["subject"]`.
+`DEFAULT_WEIGHTS["subject"]` and is not exempt from the relevance cutoff (a common subject would
+otherwise let every clip of it through).
 
   * confirmed: always on: queries the user confirmed with "this is the video I wanted"
              (`confirmed.py`). A stored query matches when its normal form equals the search's
@@ -64,7 +65,7 @@ enough that a tagged video beats a plain vector hit.
 A confirmed hit is fused with weight `DEFAULT_WEIGHTS["confirmed"]`, high enough that a confirmed
 video comes first for the same or a similar query.
 
-Relevance cutoff: a clip without a (gated) keyword hit, a subject hit, a strong action hit, a full names hit, a tag hit or a confirmed hit is dropped when its raw cosine is
+Relevance cutoff: a clip without a (gated) keyword hit, a strong action hit, a full names hit, a tag hit or a confirmed hit is dropped when its raw cosine is
 below `MIN_SIMILARITY` or more than `SIMILARITY_MARGIN` below the best cosine of the query.
 Both values are provisional (see spec/deferred.md). `all_matches=True` switches the cutoff off.
 
@@ -99,8 +100,11 @@ SNIPPET_CHARS = 200
 SNIPPET_TOKENS = 24
 HL_OPEN, HL_CLOSE = "«", "»"   # around query terms in snippets; escape the text before using as HTML
 CHUNK = 8192              # rows converted to float32 at a time (numpy float16 matmul is slow)
-DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.8, "action": 0.8,
-                   "names": 1.2, "tag": 1.5, "confirmed": 2.0}   # meaning first, words as a boost
+# Meaning first, words as a boost. Subjects, actions and names are tie-breakers: at equal weight
+# with the vector they promoted every clip sharing a common word ("cat", "man holding") above the
+# best visual match (measured on a labelled query set of a real library).
+DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.2, "action": 0.1,
+                   "names": 0.4, "tag": 1.5, "confirmed": 2.0}
 MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
 SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
@@ -779,8 +783,7 @@ class Searcher:
         return self.keyword_mode == "quoted" and has_quoted_phrase(query)
 
     def _relevant(self, row: Row, best: float | None, exempt: set[int] = frozenset()) -> bool:
-        if row.ranks["keyword"] is not None or row.ranks.get("subject") is not None \
-                or row.clip_id in exempt \
+        if row.ranks["keyword"] is not None or row.clip_id in exempt \
                 or row.ranks.get("tag") is not None or row.ranks.get("confirmed") is not None \
                 or row.similarity is None or best is None:
             return True

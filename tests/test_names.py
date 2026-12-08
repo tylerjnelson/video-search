@@ -464,9 +464,9 @@ def test_names_off_in_eval_style_retriever_sets(con):
 
 def test_default_weight_and_merge_includes_names(con):
     s = Searcher(con)
-    assert s.weights["names"] == 1.2
+    assert s.weights["names"] == 0.4
     rows = s._merge([1], [], [], names=[1])
-    assert rows[0].score == pytest.approx(1 / 61 + 1.2 / 61) and rows[0].ranks["names"] == 1
+    assert rows[0].score == pytest.approx(1 / 61 + 0.4 / 61) and rows[0].ranks["names"] == 1
 
 
 # ------------------------------------------------------------------ API
@@ -482,4 +482,4 @@ def test_search_api_returns_names_and_the_factor(cfg, lib):          # noqa: F81
     hit = next(r for r in body["results"] if r["clip_id"] == lib.c0)
     assert hit["names"] == ["zorblat quux", "zorblat"]
     assert hit["ranks"]["names"] == 1
-    assert body["weights"]["names"] == 1.2
+    assert body["weights"]["names"] == 0.4

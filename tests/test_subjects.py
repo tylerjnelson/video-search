@@ -189,14 +189,15 @@ def test_subject_terms():
     assert subject_terms("the") == [] and subject_terms("") == []
 
 
-def test_every_clip_with_the_subject_is_found_despite_the_cutoff(con):
+def test_a_subject_hit_is_not_exempt_from_the_cutoff(con):
     add_clip(con, add_video(con, "a.mp4"), 0, vec_text="q0", transcript="aaa")          # best cosine
     weak = add_clip(con, add_video(con, "b.mp4"), 0, vec_text="y1", transcript="bbb")  # cosine ~0
     with_subjects(con, weak, "cat, sofa")
     s = Searcher(con, keyword_mode="never")
     assert weak not in ids(s.search("q0"))                                # no subject hit: cut off
-    res = s.search("cat")
-    assert ids(res) == [weak] and res[0].subjects == ["cat", "sofa"]
+    assert weak not in ids(s.search("cat"))                               # a subject hit alone: cut off too
+    res = s.search("cat", all_matches=True)                              # the vector lists the other clip too
+    assert ids(res)[0] == weak and res[0].subjects == ["cat", "sofa"]
     assert {r.clip_id: r for r in res}[weak].ranks["subject"] == 1
     assert Searcher(con, keyword_mode="never").search("q0", limit=5)[0].ranks["subject"] is None
 
@@ -206,8 +207,8 @@ def test_subject_hit_works_in_every_keyword_mode_and_with_synonyms_and_plurals(c
     with_subjects(con, cid, "cat, man")
     for mode in ("quoted", "always", "never"):
         for q in ("cat", "kittens", "a tabby on the roof", "cats and dogs"):
-            assert ids(Searcher(con, keyword_mode=mode).search(q, all_matches=False)) == [cid], (mode, q)
-    assert ids(Searcher(con).search("dog")) == []                          # a different subject
+            assert ids(Searcher(con, keyword_mode=mode).search(q, all_matches=True)) == [cid], (mode, q)
+    assert Searcher(con).search("dog", all_matches=True)[0].ranks["subject"] is None   # a different subject
 
 
 def test_subject_ranking_orders_by_matched_terms_then_position(con):
@@ -251,12 +252,12 @@ def test_no_subject_match_leaves_ranking_as_before(con):
 
 
 def test_subject_weight_is_a_default_and_fusion_adds_its_rrf_term(con):
-    assert search_weights()["subject"] == 0.8
+    assert search_weights()["subject"] == 0.2
     a = add_clip(con, add_video(con, "a.mp4"), 0, vec_text="q0", transcript="aaa")
     with_subjects(con, a, "q0")
     s = Searcher(con, keyword_mode="never")
     (row,) = [r for r in s._merge([a], [], [], [a])]
-    assert row.score == pytest.approx(1 / 61 + 0.8 / 61)
+    assert row.score == pytest.approx(1 / 61 + 0.2 / 61)
 
 
 def search_weights():

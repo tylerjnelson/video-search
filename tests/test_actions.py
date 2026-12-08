@@ -447,6 +447,6 @@ def test_action_off_in_eval_style_retriever_sets_and_no_action_leaves_ranking(co
 
 def test_default_weight_and_merge_includes_action(con):
     s = Searcher(con)
-    assert s.weights["action"] == s.weights["subject"] == 0.8
+    assert s.weights["action"] == 0.1 and s.weights["subject"] == 0.2
     rows = s._merge([1], [], [], action=[1])
-    assert rows[0].score == pytest.approx(1 / 61 + 0.8 / 61) and rows[0].ranks["action"] == 1
+    assert rows[0].score == pytest.approx(1 / 61 + 0.1 / 61) and rows[0].ranks["action"] == 1
