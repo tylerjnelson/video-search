@@ -299,7 +299,7 @@ def test_stage_order_and_version():
     # the notes are part of the embedding text, so the stage is in pipeline_version ...
     assert pipeline_version(stages) != pipeline_version([s for s in stages if s.name != "audio"])
     # ... and redoing it redoes the embedding (only)
-    assert [s.name for s in stages if "audio" in (s.needs or ())] == ["embed"]
+    assert [s.name for s in stages if "audio" in (s.needs or ())] == ["actions", "embed"]
 
 
 @needs_ffmpeg
@@ -314,15 +314,17 @@ def test_backfill_audio_redoes_embed_but_not_captions(env, tmp_path, fake_embedd
     before_embed, before_caption = len(fake_embedder.calls), len(fake_captioner.calls)
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "translate 0, audio 1, caption 0, subjects 0, embed 1" in capsys.readouterr().out
+    assert "translate 0, audio 1, caption 0, subjects 0, actions 1, embed 1" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("audio")
 
     assert (r.done, r.failed) == (1, 0) and sidecar(cfg, con).exists()
-    # the notes are embedded: the embed marker went with the redone audio stage, captions stayed
+    # the notes are embedded and decide the derived singing note: the embed and actions markers
+    # went with the redone audio stage, captions stayed
     assert {x[0] for x in con.execute("SELECT stage FROM video_stages")} == \
-        {s.name for s in default_stages()} - {"embed"}
+        {s.name for s in default_stages()} - {"embed", "actions"}
     assert len(fake_captioner.calls) == before_caption
     assert Ingest(cfg, con).backfill("audio").done == 0                       # nothing left
+    assert Ingest(cfg, con).backfill("actions").done == 1
     assert Ingest(cfg, con).backfill("embed").done == 1
     assert len(fake_embedder.calls) == before_embed + 1
     assert main(["-c", str(config_file), "status"]) == 0

@@ -150,7 +150,7 @@ def test_old_caption_version_is_redone_by_backfill_and_shown_by_status(env, tmp_
     fake_captioner.calls.clear()
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "out of date (videos): translate 0, audio 0, caption 1, subjects 0, embed 1; 1 file(s) in all" in capsys.readouterr().out
+    assert "out of date (videos): translate 0, audio 0, caption 1, subjects 0, actions 0, embed 1; 1 file(s) in all" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("caption")
     assert (r.done, r.failed, r.missing) == (1, 0, 0)
     assert con.execute("SELECT caption FROM clips").fetchone()[0] == fake_captioner.text
@@ -208,7 +208,7 @@ def test_thumb_stage_drops_thumbnails_of_removed_clips(env, tmp_path):
 def test_caption_stage_comes_before_embed_and_is_required():
     stages = default_stages()
     names = [s.name for s in stages]
-    assert names[-3:] == ["caption", "subjects", "embed"] and isinstance(stages[-3], CaptionStage)
+    assert names[-4:] == ["caption", "subjects", "actions", "embed"] and isinstance(stages[-4], CaptionStage)
     assert CaptionStage.backfillable and not hasattr(CaptionStage, "optional")
 
 

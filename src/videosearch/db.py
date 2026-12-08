@@ -255,6 +255,12 @@ MIGRATIONS: list[str] = [
         UNIQUE (video_id, norm)
     );
     """,
+    # 9 -> 10: actions per clip ("dog running, woman singing", phrases joined by ", ") and the
+    # mouth check (NULL unknown, 0 no, 1 yes). Not in the keyword indexes.
+    """
+    ALTER TABLE clips ADD COLUMN actions TEXT;
+    ALTER TABLE clips ADD COLUMN mouth INTEGER;
+    """,
 ]
 
 SCHEMA_VERSION = len(MIGRATIONS)

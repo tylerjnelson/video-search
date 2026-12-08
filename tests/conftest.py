@@ -121,11 +121,21 @@ class FakeCaptioner:
         self.text_penalties = []  # repetition_penalty of each text-only call
         self.subjects_text = "cat, man"   # reply to the subjects prompt
         self.subject_calls = []  # (number of frames, fps) per clip of the subjects stage
+        self.actions_text = "dog running, woman singing"   # reply to the actions prompt
+        self.mouth_text = "no"                              # reply to the mouth prompt
+        self.action_calls = []   # (number of frames, fps) per clip of the actions stage
+        self.mouth_calls = []
 
     def caption(self, images, fps, prompt=None, max_new_tokens=None):
         if prompt is not None and prompt.startswith("List the main subjects"):
             self.subject_calls.append((len(images), fps))
             return self.subjects_text
+        if prompt is not None and prompt.startswith("List up to 5 actions"):
+            self.action_calls.append((len(images), fps))
+            return self.actions_text
+        if prompt is not None and prompt.startswith("Answer yes or no"):
+            self.mouth_calls.append((len(images), fps))
+            return self.mouth_text
         self.calls.append((len(images), fps))
         if prompt is not None or max_new_tokens is not None:
             self.prompts.append((prompt, max_new_tokens))

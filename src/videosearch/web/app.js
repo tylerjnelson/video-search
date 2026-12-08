@@ -374,6 +374,11 @@
       r.subjects.forEach(function (t) { tags.appendChild(h("span", { class: "subject-tag" }, t)); });
       body.appendChild(tags);
     }
+    if (r.actions && r.actions.length) {
+      var acts = h("p", { class: "action-tags" });
+      r.actions.forEach(function (t) { acts.appendChild(h("span", { class: "action-tag" }, t)); });
+      body.appendChild(acts);
+    }
     body.appendChild(makeTagEditor(r.video_id, r.tags));
 
     var more = r.more_matches || [];

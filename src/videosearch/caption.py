@@ -55,6 +55,20 @@ SUBJECTS_PROMPT = (
     "\"golden retriever\"; \"man\", not \"gentleman\"."
 )
 
+# The actions stage: who does what, as short phrases, plus a separate yes/no mouth question.
+# A mouth example must stay out of the actions prompt: it makes the model say it for almost
+# every animal clip.
+ACTIONS_MAX_NEW_TOKENS = 50
+ACTIONS_PROMPT = (
+    "List up to 5 actions clearly visible in this video as short phrases of subject + verb "
+    "(for example: 'dog running', 'woman singing', 'cat eating'). Comma-separated, nothing else."
+)
+MOUTH_MAX_NEW_TOKENS = 25
+MOUTH_PROMPT = (
+    "Answer yes or no: is any person or animal in this video singing, talking, or moving its "
+    "mouth as if speaking? If yes, say who."
+)
+
 
 # --------------------------------------------------------------------------- rich caption
 
@@ -383,3 +397,32 @@ def subjects_clip(captioner, path: Path, start: float, end: float) -> str:
     """The model's raw subjects reply for one clip (same frames as the caption)."""
     return caption_clip(captioner, path, start, end, prompt=SUBJECTS_PROMPT,
                         max_new_tokens=SUBJECTS_MAX_NEW_TOKENS)
+
+
+def prompts_clip(captioner, path: Path, start: float, end: float,
+                 prompts: list[tuple[str, int]]) -> list[str]:
+    """Raw replies to several `(prompt, max_new_tokens)` pairs for one clip; the frames are
+    decoded once and shared by all prompts."""
+    images = frames.clip_frames(path, start, end, FRAMES, FRAME_MAX_SIDE)
+    if not images:
+        raise RuntimeError(f"no frames decoded for {start:.2f}-{end:.2f}s")
+    fps = len(images) / (end - start)
+    return [captioner.caption(images, fps, prompt=p, max_new_tokens=n) for p, n in prompts]
+
+
+def actions_clip(captioner, path: Path, start: float, end: float) -> str:
+    """The model's raw actions reply for one clip (same frames as the caption)."""
+    return prompts_clip(captioner, path, start, end,
+                        [(ACTIONS_PROMPT, ACTIONS_MAX_NEW_TOKENS)])[0]
+
+
+def mouth_clip(captioner, path: Path, start: float, end: float) -> str:
+    """The model's raw yes/no reply to the mouth question for one clip."""
+    return prompts_clip(captioner, path, start, end, [(MOUTH_PROMPT, MOUTH_MAX_NEW_TOKENS)])[0]
+
+
+def actions_and_mouth_clip(captioner, path: Path, start: float, end: float) -> tuple[str, str]:
+    """Both raw replies (actions, mouth) for one clip from one frame decode."""
+    a, m = prompts_clip(captioner, path, start, end, [
+        (ACTIONS_PROMPT, ACTIONS_MAX_NEW_TOKENS), (MOUTH_PROMPT, MOUTH_MAX_NEW_TOKENS)])
+    return a, m

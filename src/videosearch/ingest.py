@@ -1,14 +1,14 @@
 """Ingest runner: register inbox files, run stages, move files out of the inbox.
 
 A run is stage-major: every stage processes the whole batch before the next
-stage starts, so each model is loaded once per batch (the subjects stage reuses the captioner
+stage starts, so each model is loaded once per batch (the subjects and actions stages reuse the captioner
 loaded for the caption stage). Each finished stage is
 recorded in `video_stages`, so an interrupted run resumes where it stopped.
 Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (translate, audio, caption, subjects, embed) can be back-filled on files
+changed after files were ingested (translate, audio, caption, subjects, actions, embed) can be back-filled on files
 already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
@@ -33,7 +33,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import audio, caption, confirmed, db, embed, frames, groups, neardup, ocr, segment, subjects, tags, transcribe
+from . import actions, audio, caption, confirmed, db, embed, frames, groups, neardup, ocr, segment, subjects, tags, transcribe
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
@@ -341,7 +341,7 @@ class AudioStage(Stage):
 
 
 class _SharedModel:
-    """A model that two stages use one after the other (caption and subjects)."""
+    """A model that stages use one after the other (caption, subjects and actions)."""
 
     def __init__(self) -> None:
         self.model = None
@@ -445,6 +445,66 @@ class SubjectsStage(Stage):
         log.debug("subjects %s: %d clip(s)", video.path.name, len(found))
 
 
+class ActionsStage(Stage):
+    """Who does what in each clip; writes `actions.json`, `clips.actions` and `clips.mouth`.
+
+    The captioner model answers two prompts on the same frames (decoded once per clip): a list
+    of short subject + verb phrases (`actions.normalize_actions`) and a yes/no question about
+    singing, talking or moving a mouth (`actions.parse_mouth`). A mouth that moves adds a
+    derived phrase (`actions.derive`) that depends on the clip's transcript and on music in the
+    audio notes, so this stage needs `transcribe`, `segment` and `audio`: redoing any of them
+    redoes it. The text feeds the search's action retriever, not the embedding text.
+    """
+
+    name = "actions"
+    version = "1"
+    backfillable = True
+    needs = ("transcribe", "segment", "audio")
+    model_group = "captioner"
+
+    def __init__(self, model_factory=None, shared: _SharedModel | None = None):
+        self._factory = model_factory
+        self._shared = shared or _SharedModel()
+        self.model = None
+
+    def load(self) -> None:
+        self.model = self._shared.get(self._factory or caption.load_model)
+
+    def unload(self) -> None:
+        self.model = None
+        self._shared.free()
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        music = actions.music_by_clip(video.sidecars)
+        transcripts = {r["idx"]: r["transcript"] for r in con.execute(
+            "SELECT idx, transcript FROM clips WHERE video_id=?", (video.id,))}
+        out, rows = {}, []
+        for idx, start, end in _clips(con, video.id):
+            raw_actions, raw_mouth = caption.actions_and_mouth_clip(self.model, video.path, start, end)
+            phrases = actions.normalize_actions(raw_actions)
+            mouth = actions.parse_mouth(raw_mouth)
+            final = actions.derive(phrases, mouth, transcripts.get(idx), music.get(idx, False))
+            known = bool(raw_mouth.strip())
+            out[str(idx)] = {
+                "raw_actions": raw_actions, "raw_mouth": raw_mouth, "phrases": phrases,
+                "subjects": [actions.phrase_parts(p)[0] for p in phrases],
+                "mouth": {"yes": mouth.yes, "who": mouth.who},
+                "derived": final[len(phrases):], "actions": final,
+            }
+            rows.append((actions.join_actions(final), int(mouth.yes) if known else None,
+                         video.id, idx))
+        write_json(video.sidecars / "actions.json", {
+            "version": self.version, "model": caption.MODEL, "frames": caption.FRAMES,
+            "frame_max_side": caption.FRAME_MAX_SIDE,
+            "max_new_tokens": {"actions": caption.ACTIONS_MAX_NEW_TOKENS,
+                               "mouth": caption.MOUTH_MAX_NEW_TOKENS},
+            "prompts": {"actions": caption.ACTIONS_PROMPT, "mouth": caption.MOUTH_PROMPT},
+            "clips": out,
+        })
+        con.executemany("UPDATE clips SET actions=?, mouth=? WHERE video_id=? AND idx=?", rows)
+        log.debug("actions %s: %d clip(s)", video.path.name, len(out))
+
+
 class EmbedStage(Stage):
     """One vector per clip from its frames plus the clip's text (`embed.clip_text`).
 
@@ -503,10 +563,12 @@ def default_stages() -> list[Stage]:
     # Translation, OCR, thumbnails, audio notes, captions and embeddings work per clip, so they
     # run after segmentation. The embedding text holds the translation, caption and audio notes,
     # so it comes last.
-    # Subjects follow the captions so the captioner model stays loaded for both.
+    # Subjects and actions follow the captions so the captioner model stays loaded for all three;
+    # actions come after transcription, segmentation and audio, whose output they use.
     shared = _SharedModel()
     return [ProbeStage(), TranscribeStage(), SegmentStage(), TranslateStage(), OcrStage(), ThumbStage(),
-            AudioStage(), CaptionStage(shared=shared), SubjectsStage(shared=shared), EmbedStage()]
+            AudioStage(), CaptionStage(shared=shared), SubjectsStage(shared=shared),
+            ActionsStage(shared=shared), EmbedStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -1073,7 +1135,7 @@ class Ingest:
 
     def upgrade(self, limit: int | None = None) -> UpgradeResult:
         """Bring library files up to date: run every out-of-date back-fillable stage, in
-        pipeline order (translate, audio, caption, subjects, embed), on the first `limit` out-of-date files.
+        pipeline order (translate, audio, caption, subjects, actions, embed), on the first `limit` out-of-date files.
 
         Each model loads once per stage. A file where a stage failed skips its later stages
         (they would build on stale output) and is tried again on the next upgrade."""

@@ -284,6 +284,29 @@ def cmd_subjects(args: argparse.Namespace) -> int:
     return 1 if r.failed else 0
 
 
+def cmd_actions(args: argparse.Namespace) -> int:
+    from .ingest import Ingest
+
+    cfg = load_config(args.config)
+    ensure_folders(cfg)
+    setup_logging(cfg, args.verbose)
+    lock = job_lock(cfg.folders.data, "actions")
+    stop = _make_stop(args)
+    con = db.connect(cfg.folders.db_path)
+    try:
+        with ctrl_c_stops(stop):
+            r = Ingest(cfg, con, stop=stop).backfill("actions", limit=args.limit or None)
+    finally:
+        con.close()
+        lock.release()
+    print(f"actions for {r.done} video(s), failed {r.failed}, missing from library "
+          f"{r.missing}, left for next run {r.left_for_next_run}")
+    for name in r.failures:
+        print(f"  failed: {name} (see logs/ingest.log)")
+    _print_stopped(r.stopped)
+    return 1 if r.failed else 0
+
+
 def cmd_embed(args: argparse.Namespace) -> int:
     from .ingest import Ingest
 
@@ -774,6 +797,13 @@ def build_parser() -> argparse.ArgumentParser:
     sbj.add_argument("-v", "--verbose", action="store_true", help="debug output")
     sbj.set_defaults(func=cmd_subjects)
 
+    act = sub.add_parser("actions", help="add missing action phrases (dog running, woman singing, ...) "
+                                         "and the mouth check to library files")
+    act.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
+    act.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
+    act.add_argument("-v", "--verbose", action="store_true", help="debug output")
+    act.set_defaults(func=cmd_actions)
+
     emb = sub.add_parser("embed", help="add missing or out-of-date clip embeddings to library files")
     emb.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     emb.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
@@ -795,7 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     trn.set_defaults(func=cmd_translate)
 
     upg = sub.add_parser("upgrade", help="bring library files up to date: run the out-of-date "
-                                         "translate, audio, caption, subjects and embed stages, in that order")
+                                         "translate, audio, caption, subjects, actions and embed stages, in that order")
     upg.add_argument("--limit", type=int, help="max files this run (0 = no limit)")
     upg.add_argument("--until", type=parse_until, metavar="HH:MM", help=UNTIL_HELP)
     upg.add_argument("-v", "--verbose", action="store_true", help="debug output")
