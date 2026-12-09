@@ -391,3 +391,25 @@ def test_ingest_of_a_lost_video_restores_it(cfg, con, media, tmp_path):
     assert not v["missing"] and v["status"] == "done" and Path(v["path"]).exists()
     assert Path(v["path"]).parent == cfg.folders.library
     assert con.execute("SELECT COUNT(*) FROM clips").fetchone()[0] >= 1
+
+
+def test_renamed_onto_the_name_of_a_deleted_file(cfg, con, lib):
+    """A deleted file's name taken by another indexed file (delete B, rename A to B): A moves to
+    the name, B's record is flagged missing under a placeholder path instead of failing the
+    rescan on the unique path."""
+    folder, files, ids = lib
+    copy = put(folder, "bravo copy.mp4", files["bravo"].read_bytes(), mtime=OLD - 100)
+    dup = index(con, copy, status="duplicate", duplicate_of=ids["bravo"])
+    copy.unlink()
+    files["alpha"].rename(copy)                    # alpha now under the deleted copy's name
+    files["charlie"].unlink()
+    files["bravo"].rename(folder / "charlie.mp4")  # bravo under the deleted charlie's name
+    r = rescan(cfg, con)
+    assert row(con, ids["alpha"])["path"] == str(copy)
+    assert row(con, ids["bravo"])["path"] == str(folder / "charlie.mp4")
+    assert row(con, ids["charlie"])["missing"] and row(con, dup)["missing"]
+    assert row(con, ids["charlie"])["path"] != str(folder / "charlie.mp4")
+    assert r.missing == 2
+    put(folder, "back.mp4", ("charlie" * 100).encode())  # charlie's file comes back elsewhere
+    r = rescan(cfg, con)
+    assert r.restored == 1 and row(con, ids["charlie"])["path"] == str(folder / "back.mp4")

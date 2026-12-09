@@ -267,6 +267,7 @@ While a job runs the service moves the query embedder to the CPU so queries do n
 - A record whose file is gone is matched by sha256 among unclaimed library files: same size (and time) first, then other files of that size (size is a necessary condition, so other files are never read). A match updates the path and file name (the keyword index follows).
 - An original whose file is gone while a duplicate record's file remains is pointed at that copy; the copy's row is dropped, never its file.
 - A record found nowhere is marked `missing`: hidden from search, index kept; a later rescan (or ingesting the file again) restores it with no re-ingest.
+- A missing record keeps its last path for display, unless another file now has that name (a file deleted and another renamed to it): then its path becomes `<path> [missing <id>]`, since paths are unique.
 - An unclaimed library file is recorded as a duplicate if it copies an indexed video whose own file exists; otherwise it is listed as unindexed (rescan does not ingest; move it to the inbox).
 - A file found in a different group folder than recorded is a user move: it is locked against regrouping. Found in the unsorted folder or the library folder itself, it is unlocked.
 - When it found moved or new files, the service and the CLI run a regroup pass afterwards.

@@ -119,6 +119,11 @@ def rescan(cfg: Config, con: sqlite3.Connection, *, now: float | None = None,
     return result
 
 
+def missing_placeholder(path: str, vid: int) -> str:
+    """The stored path of a missing video whose last name another file now has."""
+    return f"{path} [missing {vid}]"
+
+
 def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: float,
             progress: Callable[[dict], None]) -> None:
     stable = cfg.ingest.stable_seconds
@@ -242,8 +247,9 @@ def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: flo
     originals = {r["sha256"]: r["id"] for r in rows
                  if r["duplicate_of"] is None and r["status"] == "done" and r["id"] in present}
     sizes = {r["size"] for r in rows if r["id"] in originals.values()}
-    taken = {r["path"] for r in rows if r["id"] not in {u[0] for u in updates}}
-    taken |= {u[1] for u in updates}
+    # Paths whose file is accounted for. The stored path of a record whose file is gone is not
+    # taken: another file may now have that name (a file deleted and another renamed to it).
+    taken = set(present.values())
     new_dups: list[tuple[str, str, int, float, int]] = []   # (sha, path, size, mtime, original id)
     for p in sorted(free):
         size, mtime = free[p]
@@ -256,12 +262,21 @@ def _rescan(cfg: Config, con: sqlite3.Connection, result: RescanResult, now: flo
             result.unindexed += 1
             result.unindexed_paths.append(p)
 
+    # A record whose file is gone keeps its last path for display, unless that name now belongs
+    # to another file: then it gets a placeholder (paths are unique). A later rescan that finds
+    # its content again sets the real path.
+    gone = {r["path"]: r["id"] for r in rows if r["id"] not in present and r["id"] not in promoted}
+    needed = {u[1] for u in updates} | {d[1] for d in new_dups}
+    displaced = [(gone[p], missing_placeholder(p, gone[p])) for p in sorted(needed) if p in gone]
+
     # write everything in one transaction; paths are unique, so records that swap names first
     # get a placeholder
     con.execute("BEGIN")
     try:
         for vid in promoted:
             con.execute("DELETE FROM videos WHERE id=?", (vid,))
+        for vid, placeholder in displaced:
+            con.execute("UPDATE videos SET path=? WHERE id=?", (placeholder, vid))
         for vid, size, mtime in refresh:
             con.execute("UPDATE videos SET size=?, mtime=? WHERE id=?", (size, mtime, vid))
         for vid, *_ in updates:
