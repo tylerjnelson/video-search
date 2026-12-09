@@ -39,6 +39,7 @@ from .config import Config
 from .inbox import failed_count, scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
+from .preview import preview_path
 from . import audio, confirmed as confmod, groups, manage, neardup, notes as notemod, tags as tagmod
 from .rescan import rescan
 from .search import RRF_K, Searcher
@@ -831,6 +832,15 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
     @app.api_route("/api/video/{video_id}", methods=["GET", "HEAD"])
     def api_video(video_id: int):
         path = video_path(video_id)
+        # A video whose picture size changes has a fixed-size copy for the page (preview.py).
+        with connect() as con:
+            row = con.execute("SELECT sha256 FROM videos WHERE id=?", (video_id,)).fetchone()
+        if row is not None:
+            root = cfg.folders.sidecars.resolve()
+            copy = preview_path(root / row["sha256"]).resolve()
+            if copy.is_relative_to(root) and copy.is_file():
+                return FileResponse(copy, media_type="video/mp4",
+                                    headers={"Cache-Control": "private, no-cache"})
         ctype = VIDEO_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] \
             or "application/octet-stream"
         # no-cache: the browser may keep a copy but must revalidate it (ETag) before use, so a

@@ -84,7 +84,7 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - **Speech models.** Word-level speaker labels (a WhisperX style pipeline) were left out.
 - **Damage in the middle of a file.** A damaged end is trimmed at probe time, but a file that stops decoding part-way and plays again later keeps its full length; a clip lying wholly inside the broken part has no frames and fails the file.
 - **Transcripts without word times.** When faster-whisper's word alignment crashes, that model's transcript is kept without word timestamps: its segments go to clips whole (by midpoint), and the speech-rate note has no words to count from that transcript.
-- **Videos whose picture size changes.** Every frame is stretched to the stream's declared size, as a fixed player window shows it; frames meant to be seen small or squashed look stretched to the models.
+- **Videos whose picture size changes.** Every frame is stretched to the stream's declared size, as a fixed player window shows it; frames meant to be seen small or squashed look stretched to the models. The page's preview copy keeps them as made (letterboxed), but sizes are found from keyframes only; a codec that changes size between keyframes (possible in VP9) would be missed and play from the original file.
 
 ## 6. Learning from examples
 

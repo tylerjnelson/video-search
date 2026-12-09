@@ -128,13 +128,15 @@ def test_stage_order_needs_and_versions():
     stages = default_stages()
     names = [s.name for s in stages]
     assert names == ["probe", "transcribe", "segment", "translate", "ocr", "thumbs", "audio", "caption",
-                     "names", "subjects", "actions", "characters", "embed"]
+                     "names", "subjects", "actions", "characters", "embed", "preview"]
     by = {s.name: s for s in stages}
     assert by["caption"].needs == ("segment",)                     # frames only
     assert by["embed"].needs == ("probe", "transcribe", "segment", "translate", "ocr", "audio", "caption")
     assert by["translate"].needs == ("transcribe", "segment")
     assert by["audio"].needs == ("probe", "transcribe", "segment")
-    assert [n for n in names if by[n].backfillable] == ["transcribe", "translate", "audio", "caption", "names", "subjects", "actions", "characters", "embed"]
+    assert [n for n in names if by[n].backfillable] == ["transcribe", "translate", "audio", "caption", "names", "subjects", "actions", "characters", "embed",
+                                                         "preview"]
+    assert by["preview"].needs == ("probe",)
     # every stage is required and in pipeline_version
     for s in stages:
         others = [o for o in stages if o is not s]
@@ -363,13 +365,13 @@ def test_backfill_embeddings_and_status(env, tmp_path, fake_embedder, config_fil
 
     assert main(["-c", str(config_file), "status"]) == 0
     out = capsys.readouterr().out
-    assert "out of date (videos): transcribe 0, translate 0, audio 0, caption 0, names 0, subjects 0, actions 0, characters 0, embed 2; 2 file(s) in all" in out
+    assert "out of date (videos): transcribe 0, translate 0, audio 0, caption 0, names 0, subjects 0, actions 0, characters 0, embed 2, preview 0; 2 file(s) in all" in out
     assert "clips without a vector: 2" in out
 
     assert main(["-c", str(config_file), "embed", "--limit", "1"]) == 0
     assert "embedded 1, failed 0" in capsys.readouterr().out
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "embed 1; 1 file(s) in all" in capsys.readouterr().out
+    assert "embed 1, preview 0; 1 file(s) in all" in capsys.readouterr().out
 
     assert main(["-c", str(config_file), "embed"]) == 0
     assert "embedded 1, failed 0" in capsys.readouterr().out

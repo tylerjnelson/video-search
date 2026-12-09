@@ -36,7 +36,42 @@ TIMEOUT = 30
 SCRIPT_OPEN = 'Start-Process explorer.exe -ArgumentList ("`"" + $env:VS_PATH + "`"")'
 SCRIPT_OPEN_WITH = ('Start-Process -FilePath $env:VS_EXE '
                     '-ArgumentList @(("`"" + $env:VS_PATH + "`""))')
-SCRIPT_EXPLORER = 'Start-Process explorer.exe -ArgumentList ("/select,`"" + $env:VS_PATH + "`"")'
+# Explorer with the file selected, in front. `explorer.exe /select` alone has two problems:
+# with a window on that folder already open it often brings that window up without selecting
+# the file, and Windows lets only the program in front raise a window, so after the first
+# time the window opens behind the browser with a flashing taskbar button. So: reuse a window
+# already on the folder (or open one with /select and wait for it), select the file through
+# the Shell API (select + deselect others + scroll into view + focus = 29), and raise the
+# window; the Alt key tap first lets this background process do so.
+SCRIPT_EXPLORER = r"""
+$p = $env:VS_PATH
+$dir = [IO.Path]::GetDirectoryName($p); $name = [IO.Path]::GetFileName($p)
+Add-Type -Namespace VideoSearch -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte v, byte s, uint f, UIntPtr e);
+'@
+$shell = New-Object -ComObject Shell.Application
+function Find-Window {
+  foreach ($w in @($shell.Windows())) {
+    try { if ($w.Document.Folder.Self.Path -eq $dir) { return $w } } catch {}
+  }
+}
+$w = Find-Window
+if (-not $w) {
+  Start-Process explorer.exe -ArgumentList ("/select,`"" + $p + "`"")
+  for ($i = 0; $i -lt 50 -and -not $w; $i++) { Start-Sleep -Milliseconds 100; $w = Find-Window }
+}
+if ($w) {
+  try { $item = $w.Document.Folder.ParseName($name); if ($item) { $w.Document.SelectItem($item, 29) } } catch {}
+  $h = [IntPtr][long]$w.HWND
+  if ([VideoSearch.Win]::IsIconic($h)) { [void][VideoSearch.Win]::ShowWindow($h, 9) }
+  [VideoSearch.Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+  [VideoSearch.Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+  [void][VideoSearch.Win]::SetForegroundWindow($h)
+}
+"""
 SCRIPT_VLC = ('Start-Process -FilePath $env:VS_EXE '
               '-ArgumentList @(("--start-time=" + $env:VS_START), ("`"" + $env:VS_PATH + "`""))')
 

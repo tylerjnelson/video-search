@@ -8,7 +8,7 @@ Files stay in the inbox until every stage is done, then move to the library;
 a file whose stage fails moves to `<inbox>/_failed/` with a `.log` next to it.
 
 Every stage is required and part of `pipeline_version`. The stages that were added or
-changed after files were ingested (transcribe, translate, audio, caption, names, subjects, actions, characters, embed) can be
+changed after files were ingested (transcribe, translate, audio, caption, names, subjects, actions, characters, embed, preview) can be
 back-filled on files already in the library (`Ingest.backfill`), and `Ingest.upgrade` runs all out-of-date ones
 in order.
 
@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import sqlite3
+import subprocess
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -33,12 +34,12 @@ from typing import Callable
 
 import numpy as np
 
-from . import (actions, audio, caption, confirmed, db, embed, frames, groups, names, neardup, notes, ocr, segment,
-               subjects, tags, transcribe)
+from . import (actions, audio, caption, confirmed, db, embed, frames, groups, names, neardup, notes, ocr,
+               preview, segment, subjects, tags, transcribe)
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
-from .probe import as_dict, decodable_end, probe
+from .probe import as_dict, decodable_end, probe, rotation
 
 log = logging.getLogger(__name__)
 
@@ -678,6 +679,38 @@ class EmbedStage(Stage):
         log.debug("embed %s: %d clip(s)", video.path.name, len(rows))
 
 
+class PreviewStage(Stage):
+    """A fixed-size `preview.mp4` for the page when the picture size changes mid-stream
+    (`preview.py`); removes a stale one otherwise. A failed encode only logs a warning: the
+    page then plays the original file."""
+
+    name = "preview"
+    version = "1"
+    backfillable = True
+    needs = ("probe",)
+
+    def run(self, con: sqlite3.Connection, video: Video) -> None:
+        dest = preview.preview_path(video.sidecars)
+        sizes = preview.keyframe_sizes(video.path)
+        if len(sizes) <= 1:
+            dest.unlink(missing_ok=True)
+            return
+        try:
+            raw = read_json(video.sidecars / "probe.json")
+        except (OSError, ValueError):
+            raw = {}
+        stream = next((s for s in raw.get("streams") or [] if s.get("codec_type") == "video"), {})
+        size = preview.preview_size(sizes, rotated=rotation(stream) in (90, 270))
+        try:
+            preview.make_preview(video.path, dest, size)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+            log.warning("%s: no preview copy (%s); the page plays the original", video.path.name, e)
+            dest.unlink(missing_ok=True)
+            return
+        log.info("%s: picture size changes (%d sizes); wrote a %dx%d preview copy",
+                 video.path.name, len(sizes), *size)
+
+
 def default_stages() -> list[Stage]:
     # Transcribe runs before segmentation: long files are split at sentence ends.
     # Translation, OCR, thumbnails, audio notes, captions and embeddings work per clip, so they
@@ -691,7 +724,7 @@ def default_stages() -> list[Stage]:
     return [ProbeStage(), TranscribeStage(), SegmentStage(), TranslateStage(), OcrStage(), ThumbStage(),
             AudioStage(), CaptionStage(shared=shared_namer), NamesStage(shared=shared_namer),
             SubjectsStage(shared=shared), ActionsStage(shared=shared), CharactersStage(),
-            EmbedStage()]
+            EmbedStage(), PreviewStage()]
 
 
 def pipeline_version(stages: list[Stage]) -> str:
@@ -1259,7 +1292,7 @@ class Ingest:
 
     def upgrade(self, limit: int | None = None) -> UpgradeResult:
         """Bring library files up to date: run every out-of-date back-fillable stage, in
-        pipeline order (translate, audio, caption, names, subjects, actions, characters, embed), on the first `limit` out-of-date files.
+        pipeline order (translate, audio, caption, names, subjects, actions, characters, embed, preview), on the first `limit` out-of-date files.
 
         Each model loads once per stage. A file where a stage failed skips its later stages
         (they would build on stale output) and is tried again on the next upgrade."""

@@ -19,7 +19,7 @@ from videosearch.config import Players, Search as SearchCfg, ensure_folders, loa
 from videosearch.joblock import JobBusy, JobLock
 from videosearch.search import Searcher
 from videosearch.service import create_app
-from videosearch.winopen import Launcher, LaunchError, display_path, to_windows_path
+from videosearch.winopen import SCRIPT_EXPLORER, Launcher, LaunchError, display_path, to_windows_path
 
 BASE = "http://localhost:8700"
 
@@ -194,6 +194,22 @@ def test_video_range_streaming(cfg, lib):
     assert mkv.headers["content-type"] == "video/x-matroska"
 
 
+def test_video_serves_the_preview_copy_when_there_is_one(cfg, lib):
+    client, _ = make_client(cfg)
+    copy = cfg.folders.sidecars / "sha-a.mp4" / "preview.mp4"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.write_bytes(b"fixed-size copy")
+    r = client.get(f"/api/video/{lib.a}")
+    assert r.status_code == 200 and r.content == b"fixed-size copy"
+    assert r.headers["content-type"] == "video/mp4"
+    assert r.headers["cache-control"] == "private, no-cache"
+    copy.unlink()
+    assert client.get(f"/api/video/{lib.a}").content == bytes(range(256)) * 4
+    (lib.folder / "a.mp4").unlink()          # the original is gone: no copy served either
+    copy.write_bytes(b"fixed-size copy")
+    assert client.get(f"/api/video/{lib.a}").status_code == 404
+
+
 def test_video_missing_file_and_unknown_id(cfg, lib):
     client, _ = make_client(cfg)
     (lib.folder / "b.mkv").unlink()
@@ -289,7 +305,12 @@ def test_explorer_command(cfg, lib):
     client, spy = make_client(cfg)
     assert client.post(f"/api/explorer/{lib.a}").status_code == 200
     (cmd,) = spy.commands
-    assert cmd.argv[4] == 'Start-Process explorer.exe -ArgumentList ("/select,`"" + $env:VS_PATH + "`"")'
+    script = cmd.argv[4]
+    assert script == SCRIPT_EXPLORER
+    # reuses a window on the folder, selects the file itself and raises the window
+    assert "/select," in script and "SelectItem($item, 29)" in script
+    assert "SetForegroundWindow" in script and "$env:VS_PATH" in script
+    assert str(lib.folder) not in script                 # the path never appears in the script
     assert set(cmd.env) == {"VS_PATH", "WSLENV"}
 
 

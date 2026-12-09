@@ -59,7 +59,7 @@ def _float(value) -> float | None:
     return f if f > 0 else None
 
 
-def _rotation(stream: dict) -> int:
+def rotation(stream: dict) -> int:
     for side in stream.get("side_data_list") or []:
         if "rotation" in side:
             try:
@@ -88,7 +88,7 @@ def parse_probe(data: dict) -> ProbeInfo:
         raise ProbeError("unknown duration")
 
     width, height = video.get("width"), video.get("height")
-    if _rotation(video) in (90, 270):
+    if rotation(video) in (90, 270):
         width, height = height, width
 
     return ProbeInfo(

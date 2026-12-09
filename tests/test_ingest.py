@@ -83,8 +83,8 @@ def test_new_file_is_probed_and_moved(env, media):
     probe_json = cfg.folders.sidecars / v["sha256"] / "probe.json"
     assert json.loads(probe_json.read_text())["format"]
     stages = con.execute("SELECT stage FROM video_stages WHERE video_id=?", (v["id"],)).fetchall()
-    assert sorted(s[0] for s in stages) == ["actions", "audio", "caption", "characters", "embed", "names", "ocr", "probe",
-                                             "segment", "subjects", "thumbs", "transcribe", "translate"]
+    assert sorted(s[0] for s in stages) == ["actions", "audio", "caption", "characters", "embed", "names", "ocr", "preview",
+                                             "probe", "segment", "subjects", "thumbs", "transcribe", "translate"]
     clips = con.execute("SELECT idx, start_s, end_s FROM clips WHERE video_id=?", (v["id"],))
     assert [tuple(c) for c in clips] == [(0, 0.0, pytest.approx(2.0, abs=0.1))]
     job = con.execute("SELECT * FROM jobs").fetchone()

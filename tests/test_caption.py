@@ -166,7 +166,7 @@ def test_old_caption_version_is_redone_by_backfill_and_shown_by_status(env, tmp_
     fake_captioner.calls.clear()
 
     assert main(["-c", str(config_file), "status"]) == 0
-    assert "out of date (videos): transcribe 0, translate 0, audio 0, caption 1, names 0, subjects 0, actions 0, characters 0, embed 1; 1 file(s) in all" in capsys.readouterr().out
+    assert "out of date (videos): transcribe 0, translate 0, audio 0, caption 1, names 0, subjects 0, actions 0, characters 0, embed 1, preview 0; 1 file(s) in all" in capsys.readouterr().out
     r = Ingest(cfg, con).backfill("caption")
     assert (r.done, r.failed, r.missing) == (1, 0, 0)
     assert con.execute("SELECT caption FROM clips").fetchone()[0] == fake_captioner.text
@@ -224,10 +224,11 @@ def test_thumb_stage_drops_thumbnails_of_removed_clips(env, tmp_path):
 def test_caption_stage_comes_before_embed_and_is_required():
     stages = default_stages()
     names = [s.name for s in stages]
-    assert names[-6:] == ["caption", "names", "subjects", "actions", "characters", "embed"] and isinstance(stages[-6], CaptionStage)
+    assert names[-7:] == ["caption", "names", "subjects", "actions", "characters", "embed", "preview"]
+    assert isinstance(stages[-7], CaptionStage)
     for later in ("subjects", "actions", "characters", "names"):    # none of them feeds the caption
         assert "caption" not in (stages[names.index(later)].needs or ())
-    assert "caption" in stages[-1].needs and stages[-6].model_group == "namer"
+    assert "caption" in stages[-2].needs and stages[-7].model_group == "namer"
     assert CaptionStage.backfillable and not hasattr(CaptionStage, "optional")
 
 
