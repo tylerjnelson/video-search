@@ -38,7 +38,7 @@ from . import (actions, audio, caption, confirmed, db, embed, frames, groups, na
                preview, segment, subjects, tags, transcribe)
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
-from .inbox import scan_inbox
+from .inbox import arrived, scan_inbox
 from .probe import as_dict, decodable_end, probe, rotation
 
 log = logging.getLogger(__name__)
@@ -761,7 +761,7 @@ class IngestResult:
     restored: int = 0         # an indexed file that was missing from the library came back
     done: int = 0
     failed: int = 0
-    waiting: int = 0          # modified too recently (still copying)
+    waiting: int = 0          # still arriving: modified too recently, still changing or incomplete
     changed: int = 0          # changed while being hashed
     left_for_next_run: int = 0
     unfinished: int = 0       # stopped part-way; stays in the inbox and resumes
@@ -1095,9 +1095,12 @@ class Ingest:
         result = IngestResult(job_id)
         status, error = "failed", None
         try:
-            scan = scan_inbox(self.cfg.folders.inbox, self.cfg.ingest.stable_seconds, now)
-            result.waiting = len(scan.waiting)
-            ready = scan.ready
+            stable = self.cfg.ingest.stable_seconds
+            scan = scan_inbox(self.cfg.folders.inbox, stable, now)
+            if stable > 0 and scan.ready:
+                self._report("check", 0, len(scan.ready))   # the arrival checks take a moment
+            ready, arriving = arrived(scan.ready, stable, now)
+            result.waiting = len(scan.waiting) + len(arriving)
             if limit:
                 result.left_for_next_run = max(0, len(ready) - limit)
                 ready = ready[:limit]

@@ -6,7 +6,7 @@ library = "/mnt/c/Users/<you>/Videos/library"
 data    = "./data"
 
 [ingest]
-stable_seconds = 120        # file must be unchanged this long before ingest
+stable_seconds = 10         # file must be unchanged this long, then read whole, before ingest; 0 = no checks
 default_limit  = 500        # files per run (roughly 45-90 min on a 16 GB GPU); 0 = no limit
 
 [search]

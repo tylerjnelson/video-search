@@ -861,7 +861,7 @@
     var inbox = $("inbox-stats"), libEl = $("library-stats");
     clear(inbox); clear(libEl);
     inbox.appendChild(statsList([
-      ["Ready to ingest", ib.ready], ["Still copying", ib.waiting], ["In _failed", ib.failed]]));
+      ["Ready to ingest", ib.ready], ["Still copying or downloading", ib.waiting], ["In _failed", ib.failed]]));
     libEl.appendChild(statsList([
       ["Videos", lib.videos], ["Duplicates", lib.duplicates], ["Failed", lib.failed],
       ["Missing files", lib.missing ? h("a", { href: "#deleted" }, String(lib.missing)) : 0], ["Possible duplicates", lib.possible_duplicates],

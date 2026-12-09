@@ -65,7 +65,7 @@ Ingest is manual: the inbox is scanned only when a run starts (from the page, `v
 
 `ingest.Ingest.run` works stage by stage over a whole batch, so each model loads once per batch and is freed afterwards.
 
-1. **Scan.** `inbox.scan_inbox` splits video files into *ready* (modified time at least `[ingest] stable_seconds` ago) and *waiting* (probably still copying). A Windows copy keeps the modified time at "now" while writing, so finished copies are ready at once and downloads wait.
+1. **Scan.** `inbox.scan_inbox` splits video files into *ready* (modified time at least `[ingest] stable_seconds` ago) and *waiting* (probably still copying). A Windows copy keeps the modified time at "now" while writing, so finished copies are ready at once and downloads wait. Default 10 s (0 turns off every arrival check, as the tests do). The ready files then go through `inbox.arrived`: size and modified time must hold still over 2 s (one wait for the batch), and the file must read and decode to its end (`inbox.incomplete`: ffprobe reads it, then `decodable_end` finds no lost tail). This catches what the modified time alone misses: an MP4 whose index is not written yet, a copy whose full size is allocated but not filled, a writer that pauses. Such a file counts as *waiting* while it changed less than 10 minutes ago; after that it goes ahead and the ingest treats it as a damaged file (its decodable part is kept) or fails it.
 2. **Limit.** Up to `--limit` files (default `[ingest] default_limit`; 0 means no limit) are taken in name order; the rest are counted as left for the next run.
 3. **Register.** Each file is hashed (sha256) and checked again for changes. The hash decides what happens:
    - new content: a `videos` row with status `processing`;

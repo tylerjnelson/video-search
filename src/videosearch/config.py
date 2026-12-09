@@ -50,7 +50,7 @@ class Folders:
 
 @dataclass(frozen=True)
 class Ingest:
-    stable_seconds: int = 120
+    stable_seconds: int = 10
     default_limit: int = 500
 
 

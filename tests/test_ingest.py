@@ -304,3 +304,67 @@ def test_parse_probe_rotation_and_errors():
     ]}
     with pytest.raises(ProbeError, match="no video stream"):
         parse_probe(cover_art_only)
+
+
+# ------------------------------------------------------------------ arrival checks
+
+def make_long_video(path: Path, faststart: bool) -> Path:
+    args = ["-movflags", "+faststart"] if faststart else []
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=6",
+                    "-c:v", "libx264", "-g", "5", "-pix_fmt", "yuv420p", *args, str(path)], check=True)
+    return path
+
+
+def test_a_file_still_being_written_is_not_ready(tmp_path):
+    from videosearch.inbox import arrived
+
+    f = make_long_video(tmp_path / "growing.mp4", faststart=True)
+    calls = []
+
+    def writer_keeps_going(seconds):
+        calls.append(seconds)
+        with f.open("ab") as out:
+            out.write(b"\0" * 10)
+
+    ready, waiting = arrived([f], stable_seconds=10, sleep=writer_keeps_going, check=lambda p: None)
+    assert (ready, waiting) == ([], [f]) and calls == [2.0]
+    assert arrived([f], stable_seconds=0, sleep=writer_keeps_going) == ([f], [])   # checks off
+
+
+def test_incomplete_copies_and_downloads_are_found(tmp_path):
+    from videosearch.inbox import incomplete
+
+    whole = make_long_video(tmp_path / "whole.mp4", faststart=False)
+    assert incomplete(whole) is None
+    # moov at the end, file cut short: ffprobe can't read it yet
+    cut = tmp_path / "cut.mp4"
+    cut.write_bytes(whole.read_bytes()[: whole.stat().st_size // 2])
+    assert "not readable" in incomplete(cut)
+    # full size allocated up front (as a Windows copy does), second half not written yet
+    fast = make_long_video(tmp_path / "fast.mp4", faststart=True)
+    data = bytearray(fast.read_bytes())
+    half = len(data) // 2
+    data[half:] = bytes(len(data) - half)
+    unfilled = tmp_path / "unfilled.mp4"
+    unfilled.write_bytes(bytes(data))
+    assert "stops at" in incomplete(unfilled)
+
+
+def test_an_incomplete_file_waits_while_recent_and_goes_ahead_when_old(env, monkeypatch):
+    import videosearch.inbox as inbox
+
+    monkeypatch.setattr(inbox, "SETTLE_SECONDS", 0)
+    cfg, con = env
+    cfg = replace(cfg, ingest=replace(cfg.ingest, stable_seconds=10))
+    bad = cfg.folders.inbox / "arriving.mp4"
+    bad.write_bytes(b"not a video yet")
+    t = time.time() - 60                          # past stable_seconds, inside the grace time
+    os.utime(bad, (t, t))
+    r = Ingest(cfg, con).run()
+    assert (r.waiting, r.new, r.failed) == (1, 0, 0) and bad.exists()
+
+    t = time.time() - inbox.ARRIVING_GRACE_S - 60  # unchanged for long: a damaged file
+    os.utime(bad, (t, t))
+    r = Ingest(cfg, con).run()
+    assert (r.waiting, r.failed) == (0, 1)
+    assert (cfg.folders.inbox / "_failed" / "arriving.mp4").exists()
