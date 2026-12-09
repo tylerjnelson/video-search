@@ -173,7 +173,7 @@ There is no table for groups: the folder on disk is the group. Triggers keep bot
 
 ## 7. Search
 
-`search.Searcher` lives as long as the service. It holds all clip vectors of searchable videos in RAM (float16; `status='done'`, not a duplicate record, not missing) and loads the query embedder lazily on a chosen device (`cuda` or `cpu`); it can unload the model (the matrix stays) and unloads it after `idle_unload_minutes` without queries.
+`search.Searcher` lives as long as the service. It holds all clip vectors of searchable videos in RAM (float16; `status='done'`, not a duplicate record, not missing) and loads the query embedder lazily on a chosen device (`cuda` or `cpu`); it can unload the model (the matrix stays). After `idle_unload_minutes` without queries it frees the GPU but parks the weights in system memory (about 4 GB, bf16), so the next query moves them back in a second or two; a cold load reads the checkpoint and imports transformers, which on a slow disk took 20 s to 2 min. A job (which takes the GPU) drops the model and any parked copy; when the job ends, the service loads the model again in a background thread, so the first search after an ingest does not wait for it. Start-up still loads no model.
 
 **Meaning first.** Most searches describe what happens in a video, so the default search uses the vector retriever alone, plus the always-on subject, tag, notes and confirmed retrievers (steps 4, 5, 5a and 6):
 1. The query is embedded with the query instruction and compared with every clip vector (chunked matrix product, float32 maths), keeping the top 100.

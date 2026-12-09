@@ -487,6 +487,34 @@ def test_idle_unload(con, monkeypatch):
     assert s.unload_if_idle(15) and not s.loaded
 
 
+def test_idle_unload_parks_the_model_in_system_memory(con, monkeypatch):
+    add_clip(con, add_video(con, "a.mp4"), 0, transcript="hello")
+    loads, moves = [], []
+
+    class Movable(FakeEmbedder):
+        def move(self, device):
+            moves.append(device)
+
+    monkeypatch.setattr(embed, "load_model", lambda device="cuda": loads.append(device) or Movable())
+    s = Searcher(con, device="cuda")
+    s.search("hello")
+    s.last_used -= 16 * 60
+    assert s.unload_if_idle(15) and not s.loaded and moves == ["cpu"]
+    s.search("hello again")                      # back from system memory, no load from disk
+    assert s.loaded and loads == ["cuda"] and moves == ["cpu", "cuda"]
+
+    s.last_used -= 16 * 60
+    s.unload_if_idle(15)
+    s.set_device("cpu")                          # a job takes the GPU: the parked copy is dropped
+    s.set_device("cuda")
+    s.search("hello")
+    assert loads == ["cuda", "cuda"]
+
+    s.unload()                                   # a plain unload never parks
+    s.search("hello")
+    assert loads == ["cuda", "cuda", "cuda"] and moves == ["cpu", "cuda", "cpu"]
+
+
 def test_keyword_search_does_not_load_model_without_vectors(con):
     add_clip(con, add_video(con, "a.mp4"), 0, transcript="hello")
     con.execute("DELETE FROM clip_vec")

@@ -294,3 +294,10 @@ def fake_namer(monkeypatch, fake_captioner):
     fake = FakeNamer(captioner=fake_captioner)
     monkeypatch.setattr("videosearch.names.load_namer", lambda device="cuda": fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def no_warm_up_after_jobs(monkeypatch):
+    """The service loads the query model in a background thread after each job; tests that
+    want it turn it back on (the thread would otherwise outlive the test)."""
+    monkeypatch.setattr("videosearch.service.JobManager.warm_after_jobs", False)

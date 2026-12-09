@@ -523,6 +523,22 @@ def test_job_lifecycle_progress_and_device_switch(fake):
     assert searcher.device == "cuda"                                         # back on the GPU
 
 
+def test_the_query_model_is_loaded_again_after_a_job(fake, monkeypatch):
+    from videosearch.service import JobManager
+
+    monkeypatch.setattr(JobManager, "warm_after_jobs", True)
+    client, searcher = fake
+    client.post("/api/ingest", json={})
+    assert FakeIngest.started.wait(10)
+    assert not searcher.loaded
+    finish(client)
+    for _ in range(200):                     # loaded in the background, not by a search
+        if searcher.loaded:
+            break
+        time.sleep(0.02)
+    assert searcher.loaded and searcher.device == "cuda" and searcher.last_used is not None
+
+
 def test_default_limit_comes_from_config_and_zero_means_none(fake):
     client, _ = fake
     client.post("/api/ingest")

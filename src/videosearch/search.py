@@ -305,6 +305,7 @@ class Searcher:
         self.matrix_override: np.ndarray | None = None       # replaces the clip vectors (rows as `_ids`)
         self.query_cache: dict[str, np.ndarray] | None = None  # memoises query vectors when a dict
         self._embedder = None
+        self._parked = None   # (embedder, device): an idle-unloaded model kept in system memory
         self._recent: dict[str, np.ndarray] = {}   # last query vectors, so confirming needs no model call
         self._model_lock = threading.Lock()
         self._data_lock = threading.Lock()   # keeps refresh() from swapping the arrays mid-search
@@ -395,12 +396,31 @@ class Searcher:
         vec = self._recent.get(query)
         return vec if vec is not None else self._query_vector(query)
 
+    def _ensure_loaded(self) -> None:
+        """Load the query embedder if needed (caller holds `_model_lock`)."""
+        if self._embedder is not None:
+            return
+        t0 = time.perf_counter()
+        parked, self._parked = self._parked, None
+        if parked is not None and parked[1] == self.device:
+            parked[0].move(self.device)        # back from system memory
+            self._embedder = parked[0]
+        else:
+            self._embedder = embed.load_model(self.device)
+        self.timings["load"] = time.perf_counter() - t0
+
+    def warm(self, device: str) -> bool:
+        """Load the query embedder ahead of the next search, if it is meant to run on `device`
+        and there are vectors to search (a job may have moved it elsewhere since)."""
+        with self._model_lock:
+            if self.device != device or not len(self._ids) or "vector" not in self.retrievers:
+                return False
+            self._ensure_loaded()
+            return True
+
     def _embed_query(self, query: str) -> np.ndarray:
         with self._model_lock:
-            if self._embedder is None:
-                t0 = time.perf_counter()
-                self._embedder = embed.load_model(self.device)
-                self.timings["load"] = time.perf_counter() - t0
+            self._ensure_loaded()
             vec = embed.unit(self._embedder.embed_query(query))
             self._recent.pop(query, None)
             self._recent[query] = vec
@@ -408,12 +428,25 @@ class Searcher:
                 del self._recent[next(iter(self._recent))]
             return vec
 
-    def unload(self) -> None:
-        """Free the query embedder (and its GPU memory); the vector matrix stays."""
+    def unload(self, park: bool = False) -> None:
+        """Free the query embedder (and its GPU memory); the vector matrix stays.
+
+        `park=True` (the idle unload) keeps a GPU model's weights in system memory, so the
+        next query moves them back in a second or two; a cold load reads the multi-gigabyte
+        checkpoint from disk, which on a slow disk takes a minute or more. A plain unload
+        (a job taking the GPU, a device switch) drops a parked copy too."""
         with self._model_lock:
-            if self._embedder is None:
-                return
-            self._embedder = None
+            embedder, self._embedder = self._embedder, None
+            if not park:
+                self._parked = None
+            elif embedder is not None and self.device != "cpu" and hasattr(embedder, "move"):
+                try:
+                    embedder.move("cpu")
+                    self._parked = (embedder, self.device)
+                except Exception:
+                    log.exception("could not park the query model in system memory")
+                    self._parked = None
+            embedder = None
         import gc
 
         gc.collect()
@@ -429,7 +462,7 @@ class Searcher:
         """Unload when the model has been unused for `minutes` (<= 0 means never)."""
         if minutes > 0 and self.loaded and self.last_used is not None \
                 and time.time() - self.last_used >= minutes * 60:
-            self.unload()
+            self.unload(park=True)
             return True
         return False
 

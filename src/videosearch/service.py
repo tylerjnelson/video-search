@@ -76,6 +76,8 @@ def _iso(epoch: float) -> str:
 class JobManager:
     """Runs one ingest or back-fill job at a time in a background thread."""
 
+    warm_after_jobs = True   # load the query model again in the background when a job ends
+
     def __init__(self, cfg: Config, searcher: Searcher,
                  ingest_factory: IngestFactory = default_ingest_factory):
         self.cfg = cfg
@@ -218,6 +220,18 @@ class JobManager:
                 if self._file_lock is not None:
                     self._file_lock.release()
                     self._file_lock = None
+            if self.warm_after_jobs:
+                # A cold load reads the multi-gigabyte model from disk (a minute or more on a
+                # slow disk): do it now, not in the first search after the job.
+                threading.Thread(target=self._warm, name="warm-query-model", daemon=True).start()
+
+    def _warm(self) -> None:
+        try:
+            if self.searcher.warm(self.home_device):
+                self.searcher.last_used = time.time()   # idle time counts from here
+                log.info("query model loaded again after the job")
+        except Exception:
+            log.exception("could not load the query model after the job")
 
 
 def _group_report(rep: dict) -> dict:

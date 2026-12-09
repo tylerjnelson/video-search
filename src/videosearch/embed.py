@@ -127,6 +127,12 @@ class Embedder:
         self.processor = AutoProcessor.from_pretrained(MODEL, padding_side="right")
         self.revision = getattr(self.net.config, "_commit_hash", None)
 
+    def move(self, device: str) -> None:
+        """Move the weights (dtype kept): to "cpu" to park them in system memory, back to the
+        GPU in a second or two instead of reading the checkpoint from disk again."""
+        self.net.to(device)
+        self.device = device
+
     def truncate_text(self, text: str, max_tokens: int) -> str:
         tok = self.processor.tokenizer
         ids = tok(text, add_special_tokens=False)["input_ids"]
