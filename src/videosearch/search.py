@@ -65,7 +65,8 @@ otherwise let every clip of it through).
              video does. Stored vectors missing from the table are embedded and saved here.
 
 An action hit is fused with weight `DEFAULT_WEIGHTS["action"]` (like a subject hit), a names hit
-with `DEFAULT_WEIGHTS["names"]`.
+with `DEFAULT_WEIGHTS["names"]`, or with `DEFAULT_WEIGHTS["name_query"]` (as strong as a tag) when
+the query is only a name (`Searcher._name_query_clips`).
 
 A tag hit needs no coverage gate either and is fused with weight `DEFAULT_WEIGHTS["tag"]`, high
 enough that a tagged video beats a plain vector hit.
@@ -114,7 +115,7 @@ CHUNK = 8192              # rows converted to float32 at a time (numpy float16 m
 # with the vector they promoted every clip sharing a common word ("cat", "man holding") above the
 # best visual match (measured on a labelled query set of a real library).
 DEFAULT_WEIGHTS = {"vector": 1.0, "keyword": 0.5, "subject": 0.2, "action": 0.1,
-                   "names": 0.4, "tag": 1.5, "notes": 1.5, "confirmed": 2.0}
+                   "names": 0.4, "name_query": 1.5, "tag": 1.5, "notes": 1.5, "confirmed": 2.0}
 MIN_SIMILARITY = 0.30     # provisional (spec/deferred.md): absolute cosine floor
 SIMILARITY_MARGIN = 0.12  # provisional (spec/deferred.md): max distance below the best cosine
 SHORT_QUERY_TERMS = 2     # up to this many terms, a keyword hit must cover all of them
@@ -568,6 +569,30 @@ class Searcher:
         return [cid for _, cid in kept], full_ids & {cid for _, cid in kept}
 
     @staticmethod
+    def _name_query_clips(con: sqlite3.Connection, query: str, full_ids: set[int]) -> set[int]:
+        """The clips among `full_ids` (full names matches) whose matched names cover every word of
+        the query that is not a stop word or generic: the query is only a name ("frieren",
+        "gus fring"). The vector retriever cannot know such a name, so these hits are fused with
+        the weight of a tag (`name_query`) instead of the tie-breaker weight of `names`."""
+        if not full_ids:
+            return set()
+        qwords = tagmod.words(query)
+        need = {i for i, w in enumerate(qwords) if w not in STOPWORDS and w not in namesmod.GENERIC}
+        if not need:
+            return set()
+        q = ",".join("?" * len(full_ids))
+        out = set()
+        for cid, stored_names, stored_chars, caption, subjects in con.execute(
+                f"SELECT id, names, characters, caption, subjects FROM clips WHERE id IN ({q})",
+                sorted(full_ids)):
+            entries = namesmod.combined(stored_names, stored_chars,
+                                        drawn=namesmod.looks_drawn(caption, subjects))
+            m = namesmod.match_entries(entries, qwords, STOPWORDS)
+            if m.full and need <= m.covered:
+                out.add(cid)
+        return out
+
+    @staticmethod
     def _tag_ranking(con: sqlite3.Connection, query: str, lang: str | None) -> dict[int, int]:
         """Clip id -> rank for the clips of videos whose manual tags match the query (see
         `tags.match_tags`). All clips of one video share its rank; videos with a full tag match
@@ -777,7 +802,8 @@ class Searcher:
     def _merge(self, vec: list[int], word: list[int], tri: list[int],
                subject: list[int] | None = None, tag: dict[int, int] | None = None,
                confirmed: dict[int, int] | None = None, action: list[int] | None = None,
-               names: list[int] | None = None, notes: dict[int, int] | None = None) -> list[Row]:
+               names: list[int] | None = None, notes: dict[int, int] | None = None,
+               name_query: set[int] | frozenset[int] = frozenset()) -> list[Row]:
         rank_v = {c: i for i, c in enumerate(vec, 1)}
         rank_w = {c: i for i, c in enumerate(word, 1)}
         rank_t = {c: i for i, c in enumerate(tri, 1)}
@@ -792,10 +818,11 @@ class Searcher:
         rank_c = confirmed or {}
         rows = []
         for c in rank_v.keys() | rank_k.keys() | rank_s.keys() | rank_a.keys() | rank_n.keys() | rank_g.keys() | rank_o.keys() | rank_c.keys():
-            score = sum(self.weights[name] / (RRF_K + r[c]) for name, r in
+            names_weight = "name_query" if c in name_query else "names"
+            score = sum(self.weights[weight] / (RRF_K + r[c]) for weight, r in
                         (("vector", rank_v), ("keyword", rank_k), ("subject", rank_s),
-                                      ("action", rank_a), ("names", rank_n), ("tag", rank_g),
-                                      ("notes", rank_o), ("confirmed", rank_c)) if c in r)
+                         ("action", rank_a), (names_weight, rank_n), ("tag", rank_g),
+                         ("notes", rank_o), ("confirmed", rank_c)) if c in r)
             rows.append(Row(c, score, {"vector": rank_v.get(c), "keyword": rank_k.get(c),
                                        "word": rank_w.get(c), "trigram": rank_t.get(c),
                                        "subject": rank_s.get(c), "action": rank_a.get(c), "names": rank_n.get(c),
@@ -868,7 +895,9 @@ class Searcher:
                          if "confirmed" in self.retrievers else {})
             self.timings["confirmed"] = time.perf_counter() - t
 
-            merged = self._merge(vec.ranked, word, tri, subject, tag, confirmed, action, named, notes)
+            name_query = self._name_query_clips(con, query, full_names)
+            merged = self._merge(vec.ranked, word, tri, subject, tag, confirmed, action, named, notes,
+                                 name_query)
             for r in merged:
                 r.similarity = vec.sim(r.clip_id)
             if not all_matches:

@@ -13,7 +13,7 @@ import sqlite_vec
 from videosearch import db, names
 from videosearch.cli import main
 from videosearch.ingest import CharactersStage, Ingest, NamesStage, Video, default_stages, out_of_date
-from videosearch.search import Searcher
+from videosearch.search import RRF_K, Searcher
 from test_search import add_clip, add_video, con, ids  # noqa: F401  (con is a fixture)
 from test_service import cfg, lib, make_client  # noqa: F401  (fixtures)
 from test_upgrade import env, library, video_ids  # noqa: F401  (fixtures)
@@ -484,3 +484,20 @@ def test_search_api_returns_names_and_the_factor(cfg, lib):          # noqa: F81
     assert hit["names"] == ["zorblat quux", "zorblat"]
     assert hit["ranks"]["names"] == 1
     assert body["weights"]["names"] == 0.4
+
+
+def test_a_query_that_is_only_a_name_ranks_its_clip_above_picture_matches(con):
+    """The picture model does not know a character's name, so for a query that is only the name
+    a full names match weighs like a tag; with other words in the query it stays a tie-breaker."""
+    for i in range(25):     # clips whose vectors match the query words well, without the name
+        add_clip(con, add_video(con, f"v{i}.mp4"), 0, vec_text=f"zorblat dancing w{i}",
+                 transcript=f"clip {i}")
+    named = weak_clip(con, "named.mp4")
+    with_names(con, named, None, "zorblat")
+    s = Searcher(con, keyword_mode="never")
+    assert ids(s.search("zorblat"))[0] == named
+    assert ids(s.search("the zorblat"))[0] == named                                   # stop words aside
+    # more than a name: the names hit adds only the tie-breaker weight to the clip's score
+    r = next(r for r in s.search("zorblat dancing", all_matches=True) if r.clip_id == named)
+    assert r.ranks["names"] == 1
+    assert abs(r.score - (1.0 / (RRF_K + r.ranks["vector"]) + 0.4 / (RRF_K + 1))) < 1e-9
