@@ -394,3 +394,29 @@ def test_transcribe_backfill_updates_clips_in_place(env, tmp_path, fake_whisper,
     up = Ingest(cfg, con).upgrade()
     assert up.stages == {"translate": 1, "audio": 1, "actions": 1, "embed": 1} and up.done == 1
     assert [tuple(x) for x in con.execute("SELECT id, idx, start_s, end_s FROM clips")] == before
+
+
+def test_word_timing_crash_falls_back_to_segment_times():
+    """faster-whisper's word alignment can raise IndexError on some audio; the transcript is
+    then redone without word times instead of failing the file."""
+    from types import SimpleNamespace
+
+    class AlignCrash:
+        calls = []
+
+        def transcribe(self, audio, word_timestamps, **kw):
+            self.calls.append(word_timestamps)
+
+            def segs():
+                if word_timestamps:
+                    raise IndexError("boolean index did not match indexed array")
+                yield SimpleNamespace(start=0.0, end=2.0, text=" Hello there", words=None)
+
+            return segs(), SimpleNamespace(language="en", language_probability=0.95)
+
+    model = AlignCrash()
+    out = transcribe.transcribe(model, np.zeros(32000, np.float32))
+    assert model.calls == [True, False]
+    assert out["language"] == "en"
+    assert out["segments"] == [{"start": 0.0, "end": 2.0, "text": "Hello there", "words": []}]
+    assert transcribe.clip_text(out, 0.0, 2.0) == "Hello there"

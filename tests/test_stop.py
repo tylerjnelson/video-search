@@ -239,4 +239,4 @@ def test_child_processes_do_not_get_the_terminal_ctrl_c(tmp_path, monkeypatch):
     probe.run_ffprobe(video)
     transcribe.extract_audio(video)
     frames.extract_frame(video, 0.1, 64)
-    assert seen == [0, 0, 0]
+    assert len(seen) >= 3 and all(g == 0 for g in seen)

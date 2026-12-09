@@ -38,7 +38,7 @@ from . import (actions, audio, caption, confirmed, db, embed, frames, groups, na
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import scan_inbox
-from .probe import as_dict, probe
+from .probe import as_dict, decodable_end, probe
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +97,14 @@ class ProbeStage(Stage):
 
     def run(self, con: sqlite3.Connection, video: Video) -> None:
         info, raw = probe(video.path)
+        start_time = float((raw.get("format") or {}).get("start_time") or 0.0)
+        end = decodable_end(video.path, info.duration, start_time)
+        if end is not None:
+            # A damaged file: the clips and every later stage use only the part that decodes.
+            log.warning("%s: picture stops decoding at %.2fs of %.2fs; using the part that decodes",
+                        video.path.name, end, info.duration)
+            raw["decodable_duration"] = end
+            info.duration = end
         write_json(video.sidecars / "probe.json", raw)
         con.execute(
             "UPDATE videos SET duration=?, fps=?, width=?, height=?, vcodec=?, acodec=? WHERE id=?",

@@ -375,3 +375,58 @@ def test_clean_caption_speech_summaries_survive_mood_words():
                                "The speaker discusses prices urgent and serious.", "speech in English")
     assert out.startswith('A man says the sale is amazing. The man says "buy now".')
     assert "urgent" not in out and "serious" not in out and "discusses prices" in out
+
+
+def make_resizing_video(path: Path) -> Path:
+    """A WebM whose picture size changes on every frame (as some web videos do)."""
+    parts = []
+    sizes = ["64x48", "30x20", "50x12", "16x40", "64x48", "22x22", "40x30", "10x46"] * 3
+    for i, s in enumerate(sizes):
+        part = path.with_name(f"part{i}.webm")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        f"color=c={'red' if i < 12 else 'blue'}:s={s}:r=10:d=0.1",
+                        "-c:v", "libvpx", "-b:v", "200k", str(part)], check=True)
+        parts.append(part)
+    listing = path.with_name("parts.txt")
+    listing.write_text("".join(f"file '{p.name}'\n" for p in parts))
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(listing),
+                    "-c", "copy", str(path)], check=True)
+    return path
+
+
+def test_clip_frames_of_a_stream_that_changes_size(tmp_path):
+    video = make_resizing_video(tmp_path / "resize.webm")
+    for n in (2, 8):
+        imgs = frames.clip_frames(video, 0.0, 2.4, n, 768)
+        assert len(imgs) == n
+        assert {i.shape for i in imgs} == {(48, 64, 3)}  # the declared size, never a stray one
+    assert is_red(imgs[0]) and not is_red(imgs[-1])  # in time order (n=8: slots well inside each half)
+
+
+def test_frames_of_a_damaged_file(tmp_path):
+    """A file that stops decoding part-way: frames past the damage are missing, not an error,
+    and the probe stage's check finds where the picture ends."""
+    from videosearch.probe import decodable_end, probe
+
+    video = tmp_path / "ok.mp4"  # 4 s of moving picture, a keyframe every half second
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=4",
+                    "-c:v", "libx264", "-g", "5", "-pix_fmt", "yuv420p", str(video)], check=True)
+    data = bytearray(video.read_bytes())
+    mdat = data.find(b"mdat")  # the box: 4-byte size, then "mdat", then the frame data
+    end = mdat - 4 + int.from_bytes(data[mdat - 4:mdat], "big")
+    cut = mdat + 4 + (end - mdat - 4) // 3  # damage the last two thirds of the frame data
+    data[cut:end] = bytes(end - cut)
+    damaged = tmp_path / "damaged.mp4"
+    damaged.write_bytes(bytes(data))
+
+    info, _ = probe(damaged)
+    end = decodable_end(damaged, info.duration)
+    assert end is not None and 0.5 < end < info.duration - 1
+    assert frames.extract_frame(damaged, 3.5, 768) is None
+    assert len(frames.clip_frames(damaged, 0.0, end, 4, 768)) == 4
+    assert decodable_end(video, probe(video)[0].duration) is None
+
+
+def test_extract_frame_of_a_stream_that_changes_size(tmp_path):
+    video = make_resizing_video(tmp_path / "resize.webm")
+    assert frames.extract_frame(video, 0.55, 768).shape == (48, 64, 3)  # a 22x22 frame, stretched

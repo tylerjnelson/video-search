@@ -157,17 +157,13 @@ def hallucination_reason(segments: list[dict], language_prob: float) -> str | No
     return None
 
 
-def transcribe(model: Any, audio: np.ndarray) -> dict:
-    """Run Whisper and return the `transcript.json` content."""
-    if audio.size < SAMPLE_RATE // 10:  # under 0.1 s of audio: nothing to transcribe
-        return {"language": UNKNOWN, "language_prob": 0.0, "segments": [], "discarded": None}
-
+def _run_whisper(model: Any, audio: np.ndarray, word_timestamps: bool) -> tuple[list[dict], Any]:
     segs, info = model.transcribe(
         audio,
         beam_size=5,
         vad_filter=False,
         condition_on_previous_text=False,
-        word_timestamps=True,
+        word_timestamps=word_timestamps,
     )
     segments = [
         {
@@ -179,8 +175,24 @@ def transcribe(model: Any, audio: np.ndarray) -> dict:
                 for w in (s.words or [])
             ],
         }
-        for s in segs
+        for s in segs  # a generator: the decoding (and any alignment error) happens here
     ]
+    return segments, info
+
+
+def transcribe(model: Any, audio: np.ndarray) -> dict:
+    """Run Whisper and return the `transcript.json` content."""
+    if audio.size < SAMPLE_RATE // 10:  # under 0.1 s of audio: nothing to transcribe
+        return {"language": UNKNOWN, "language_prob": 0.0, "segments": [], "discarded": None}
+
+    try:
+        segments, info = _run_whisper(model, audio, word_timestamps=True)
+    except IndexError as e:
+        # faster-whisper's word alignment can crash on a segment without text tokens
+        # ("boolean index did not match indexed array"). Redo without word times: the
+        # segments are then placed in clips by their own start and end (`clip_text`).
+        log.warning("word timing failed (%s), transcribing without word times", e)
+        segments, info = _run_whisper(model, audio, word_timestamps=False)
     result = {
         "language": info.language,
         "language_prob": round(float(info.language_probability), 3),

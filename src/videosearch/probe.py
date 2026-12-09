@@ -101,6 +101,43 @@ def parse_probe(data: dict) -> ProbeInfo:
     )
 
 
+TAIL_CHECK_S = 2.0   # decode this much of the end of the file to look for damage
+LOST_TAIL_MIN_S = 1.0  # shorten the duration only when at least this much won't decode
+
+
+def decodable_end(path: Path, duration: float, start_time: float = 0.0,
+                  timeout: float = 600) -> float | None:
+    """Where the decodable picture ends, if a damaged file (a broken download or copy) stops
+    decoding well before its declared `duration`; None when the end decodes.
+
+    The last `TAIL_CHECK_S` seconds are decoded first; only if that reports errors is the whole
+    video stream listed, frame by frame, to find the last frame that decodes.
+    """
+    tail = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-max_error_rate", "1",
+         "-ss", f"{max(0.0, duration - TAIL_CHECK_S):.3f}", "-i", str(path.resolve()),
+         "-map", "0:V:0", "-f", "null", "-"],
+        capture_output=True, timeout=timeout, process_group=0,
+    )
+    if tail.returncode == 0 and not tail.stderr.strip():
+        return None
+    listing = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
+         "frame=best_effort_timestamp_time,duration_time", "-of", "csv=p=0", str(path.resolve())],
+        capture_output=True, timeout=timeout, process_group=0,
+    )
+    end = 0.0
+    for line in listing.stdout.decode(errors="replace").splitlines():
+        ts, _, dur = line.strip().partition(",")
+        try:
+            end = max(end, float(ts) - start_time + (float(dur) if dur.strip(", ") else 0.0))
+        except ValueError:
+            continue
+    if end <= 0 or end >= duration - LOST_TAIL_MIN_S:
+        return None
+    return round(end, 3)
+
+
 def probe(path: Path) -> tuple[ProbeInfo, dict]:
     raw = run_ffprobe(path)
     return parse_probe(raw), raw
