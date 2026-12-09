@@ -61,6 +61,8 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - `autostart install --wsl-at-login` on a real Windows login: the Startup shortcut that keeps the distro running, and that the service is then up without anything being clicked.
 - `autostart remove --include-wsl-startup` against a real Startup folder.
 - Non-Latin on-screen text on real footage. The per-script OCR re-run was verified on generated videos; the real samples had Latin text only.
+- The preview copy of videos whose picture size changes was checked by its frame sizes and frame count, not watched in the browser that flickered on the original.
+- Show in Explorer reusing an open folder window, selecting the file and coming to the front was checked from WSL (selected item and foreground window read back through the Shell and user32), not clicked from the page.
 - Playback of codecs the browser cannot decode (some mkv, avi, HEVC) is handled by a "Preview not available, use Open" message; an optional low-resolution preview transcode was never built.
 
 ## 5. Known limitations
@@ -78,6 +80,9 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - **Action phrases.** The derived "singing along to music" note follows a yes from the mouth question, which also fires on clips where someone plays an instrument or only moves their lips; common verbs (moving, looking) match many clips, which is why the action weight is low.
 - **Names coverage.** The names model knows popular games, shows, brands and some well-known people, but misses many real people and anything niche or recent, and sometimes pads a reply with related titles. The tagger covers drawn characters only. Names specific to a library need a tag or a note (or the learning-from-examples work in section 6).
 - **First search after saving a note** embeds the note's pieces on the spot, so it can be slower.
+- **First search after the service starts** loads the query model from disk (20 s to 2 min on a slow disk); start-up loads no model on purpose. Idle unloads keep it in system memory, and a job's end reloads it in the background.
+- **Ingest does not wait for arriving files.** A file still being copied or downloaded (or one that does not yet read to its end) is skipped by that run and counted as waiting; the next click picks it up. A file that still does not decode after 10 minutes unchanged is handled as damaged.
+- **Show in Explorer and the Alt key.** To bring Explorer to the front from a background process, the launcher taps Alt; a program that reacts to a lone Alt press could see it.
 - **Library folder edits during a run.** Ingest touches only the inbox. A library change made while a job runs is picked up by the next rescan.
 - **No live folder watching.** Windows changes under `/mnt/c` are not seen by inotify, so the inbox is scanned only when a run starts.
 - **Shot detection quality.** PySceneDetect's adaptive detector is used as is; a stronger detector (TransNetV2) was kept as a fallback in case cuts turn out poor on real content.
