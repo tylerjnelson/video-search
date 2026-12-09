@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __version__, db
 from .config import Config, ConfigError, ensure_folders, load_config
-from .inbox import video_files
+from .inbox import failed_count, video_files
 from .joblock import JobBusy, job_lock
 
 
@@ -37,6 +37,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     rows = con.execute("SELECT status, COUNT(*) AS n FROM videos WHERE missing=0 "
                        "GROUP BY status").fetchall()
     counts = {r["status"]: r["n"] for r in rows}
+    if "failed" in counts:
+        counts["failed"] = failed_count(con)     # only files still in _failed
+        if not counts["failed"]:
+            del counts["failed"]
     missing = con.execute("SELECT COUNT(*) FROM videos WHERE missing=1").fetchone()[0]
     clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
     from .ingest import out_of_date

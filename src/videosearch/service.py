@@ -36,7 +36,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from . import db
 from .cli import parse_until
 from .config import Config
-from .inbox import scan_inbox, video_files
+from .inbox import failed_count, scan_inbox, video_files
 from .ingest import Ingest, StopSignal, out_of_date
 from .joblock import JobBusy, JobLock
 from . import audio, confirmed as confmod, groups, manage, neardup, notes as notemod, tags as tagmod
@@ -777,6 +777,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
             by_status = {r["status"]: r["n"] for r in con.execute(
                 "SELECT status, COUNT(*) AS n FROM videos WHERE missing=0 GROUP BY status")}
             missing = con.execute("SELECT COUNT(*) FROM videos WHERE missing=1").fetchone()[0]
+            failed = failed_count(con)
             possible = neardup.counts(con)[0]
             clips = con.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
             stale = out_of_date(con)
@@ -793,7 +794,7 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         return {
             "inbox": inbox_state(),
             "library": {"videos": by_status.get("done", 0), "duplicates": by_status.get("duplicate", 0),
-                        "failed": by_status.get("failed", 0), "missing": missing,
+                        "failed": failed, "missing": missing,
                         "possible_duplicates": possible, "clips": clips,
                         "searchable_clips": searcher.clip_count},
             "out_of_date": {"transcribe": {"videos": len(stale.get("transcribe", []))},

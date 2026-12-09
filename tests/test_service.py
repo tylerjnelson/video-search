@@ -821,6 +821,8 @@ def test_failed_lists_rows_rowless_files_and_skips_retried(cfg):
     two = by["two.mkv"]
     assert two["video_id"] is None and two["stage"] == "register"
     assert two["reason"] == "OSError: [Errno 5] read error"
+    # the library count goes by the same rule: the row whose file was put back is not counted
+    assert client.get("/api/status").json()["library"]["failed"] == 1
 
 
 def test_failed_without_log_or_files_and_explorer_by_id(cfg):

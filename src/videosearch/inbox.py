@@ -44,3 +44,11 @@ def scan_inbox(inbox: Path, stable_seconds: float, now: float | None = None) -> 
             continue
         (ready if now - mtime >= stable_seconds else waiting).append(p)
     return InboxScan(ready, waiting)
+
+
+def failed_count(con) -> int:
+    """`failed` records whose file is still in `_failed`. A record whose file was put back for a
+    retry, or deleted, is left in the database (a retry finds it by content) but not counted, as
+    in the Manage tab's list of failed files."""
+    return sum(1 for (path,) in con.execute("SELECT path FROM videos WHERE status='failed'")
+               if Path(path).is_file())
