@@ -82,6 +82,9 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - **No live folder watching.** Windows changes under `/mnt/c` are not seen by inotify, so the inbox is scanned only when a run starts.
 - **Shot detection quality.** PySceneDetect's adaptive detector is used as is; a stronger detector (TransNetV2) was kept as a fallback in case cuts turn out poor on real content.
 - **Speech models.** Word-level speaker labels (a WhisperX style pipeline) were left out.
+- **Damage in the middle of a file.** A damaged end is trimmed at probe time, but a file that stops decoding part-way and plays again later keeps its full length; a clip lying wholly inside the broken part has no frames and fails the file.
+- **Transcripts without word times.** When faster-whisper's word alignment crashes, that model's transcript is kept without word timestamps: its segments go to clips whole (by midpoint), and the speech-rate note has no words to count from that transcript.
+- **Videos whose picture size changes.** Every frame is stretched to the stream's declared size, as a fixed player window shows it; frames meant to be seen small or squashed look stretched to the models.
 
 ## 6. Learning from examples
 

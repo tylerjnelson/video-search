@@ -20,7 +20,7 @@ Models (about 30 GB) download on first use. Windows shortcut, autostart and cont
 - **Ingest:** put videos in the inbox, then click **Ingest now** on the Ingest tab (or run `videosearch ingest`). Finished files move into the library, sorted into subject folders.
 - **Search:** describe the scene ("a cat knocking a glass off a table"). Put exact words in quotes to also match transcripts, on-screen text and file names. Each result can be opened, opened at the matched time in VLC, or shown in Explorer.
 - **Teach it:** on a result, click **✎ Add text** to add tags or notes in your own words, or **✓** to mark "this is the video I wanted" for that search. Either way, the video is found next time.
-- **Manage tab:** duplicates, missing files, failed ingests and recent folder moves.
+- **Manage tab:** duplicates, missing files, failed ingests and recent folder moves. A file that fails waits in the inbox's `_failed` folder with a `.log` saying why; move it back into the inbox to try again.
 
 Common commands:
 
