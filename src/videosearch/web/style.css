@@ -24,6 +24,8 @@ h2 { font-size: 1.25rem; } h3 { font-size: 1rem; }
 .top { display: flex; align-items: center; gap: 1.5rem; flex-wrap: wrap; padding: .6rem 1rem;
   background: var(--panel); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
 .brand { font-size: 1.15rem; margin: 0; }
+.power { margin-left: auto; display: flex; align-items: center; gap: .5rem; }
+.power .muted { font-size: .85rem; }
 .tabs { display: flex; gap: .25rem; }
 .tabs button { background: transparent; border: 0; border-bottom: 3px solid transparent; border-radius: 0;
   padding: .45rem .8rem; color: var(--muted); font-weight: 600; }

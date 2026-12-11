@@ -20,6 +20,11 @@
     <button type="button" role="tab" id="tab-manage" data-tab="manage" aria-selected="false" aria-controls="view-manage">Manage</button>
     <button type="button" role="tab" id="tab-ingest" data-tab="ingest" aria-selected="false" aria-controls="view-ingest">Ingest <span id="job-badge" class="badge badge-live" hidden>running</span></button>
   </nav>
+  <div class="power">
+    <span id="power-msg" class="muted" role="status"></span>
+    <button type="button" id="btn-resume" class="primary" hidden>Resume</button>
+    <button type="button" id="btn-pause" title="Stop the running job where its progress is saved and unload every model">Pause</button>
+  </div>
 </header>
 
 <main>

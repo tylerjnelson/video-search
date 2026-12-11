@@ -73,8 +73,18 @@ def _iso(epoch: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
+PAUSED_FILE = "paused.json"
+# Database-only jobs take no stop request; they run to the end (seconds, not hours).
+UNSTOPPABLE = ("rescan", "neardup", "regroup")
+
+
 class JobManager:
-    """Runs one ingest or back-fill job at a time in a background thread."""
+    """Runs one ingest or back-fill job at a time in a background thread.
+
+    Pause (the button in the page's top bar) stops the running job at the next point where its
+    progress is saved (after the current step of the current file), frees every model, and
+    records the job in `paused.json` in the data folder when work was left, so Resume can start
+    it again after a restart too. Finished steps are never repeated."""
 
     warm_after_jobs = True   # load the query model again in the background when a job ends
 
@@ -90,13 +100,32 @@ class JobManager:
         self._stop: StopSignal | None = None
         self._file_lock: JobLock | None = None
         self._thread: threading.Thread | None = None
+        self._pausing = False                    # Pause was pressed while the job runs
 
     # ---- state
 
     def current(self) -> dict:
         with self._lock:
             job = self._job or self._last
-            return {"running": self._job is not None, "job": dict(job) if job else None}
+            return {"running": self._job is not None, "job": dict(job) if job else None,
+                    "paused": self.paused()}
+
+    @property
+    def _paused_path(self) -> Path:
+        return self.cfg.folders.data / PAUSED_FILE
+
+    def paused(self) -> dict | None:
+        """The paused job waiting for Resume, if any."""
+        try:
+            rec = json.loads(self._paused_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return rec if isinstance(rec, dict) and isinstance(rec.get("kind"), str) else None
+
+    def _forget_paused(self, kind: str | None = None) -> None:
+        rec = self.paused()
+        if rec is not None and (kind is None or rec["kind"] == kind):
+            self._paused_path.unlink(missing_ok=True)
 
     def running(self) -> bool:
         with self._lock:
@@ -132,11 +161,13 @@ class JobManager:
                 stop = StopSignal(deadline=until)
                 job = {"kind": kind, "stage": None, "files_done": 0, "files_total": 0,
                        "current_file": None, "started": _iso(time.time()), "job_id": None,
-                       "status": "running", "stopping": False, "limit": limit,
+                       "status": "running", "stopping": False, "pausing": False, "limit": limit,
                        "until": _iso(until) if until else None,
                        "counts": None, "failures": [], "error": None, "finished": None,
                        "report": None, "full": full}
                 self._job, self._stop, self._file_lock = job, stop, file_lock
+                self._pausing = False
+                self._forget_paused(kind)             # this run picks up where it left off
                 self._thread = threading.Thread(target=self._run, args=(job, stop), daemon=False,
                                                 name=f"job-{kind}")
                 self._thread.start()
@@ -154,6 +185,28 @@ class JobManager:
             self._stop.requested = True
             self._job["stopping"] = True
             return True
+
+    def pause(self) -> dict:
+        """Stop the running job at its next save point and free every model (now, and again
+        when the job has stopped). Returns {"pausing": a job is stopping, "kind": ...}."""
+        with self._lock:
+            job = self._job
+            if job is not None:
+                self._pausing = True
+                job["pausing"] = True
+                if job["kind"] not in UNSTOPPABLE and self._stop is not None:
+                    self._stop.requested = True
+                    job["stopping"] = True
+        self.searcher.unload()          # the query model, parked copy included
+        return {"pausing": job is not None, "kind": job["kind"] if job else None}
+
+    def resume(self) -> dict:
+        """Start the paused job again; raises LookupError when there is none, `JobBusy` when
+        a job runs."""
+        rec = self.paused()
+        if rec is None:
+            raise LookupError("nothing is paused")
+        return self.start(rec["kind"], limit=rec.get("limit"), full=bool(rec.get("full")))
 
     def _progress(self, job: dict, event: dict) -> None:
         with self._lock:
@@ -214,16 +267,34 @@ class JobManager:
             except Exception:
                 log.exception("could not switch the query model back to %s", self.home_device)
             with self._lock:
+                paused = self._pausing
+                if paused and status == "stopped":
+                    status = "paused"
+                    self._save_paused(job)
                 job.update(status=status, counts=counts, failures=failures, error=error,
                            stage=None, current_file=None, finished=_iso(time.time()))
                 self._last, self._job, self._stop = job, None, None
+                self._pausing = False
                 if self._file_lock is not None:
                     self._file_lock.release()
                     self._file_lock = None
-            if self.warm_after_jobs:
+            if paused:
+                self.searcher.unload()      # a search during the job may have loaded it
+                log.info("paused: the %s job is %s and every model is unloaded", job["kind"],
+                         "saved for Resume" if status == "paused" else "finished")
+            elif self.warm_after_jobs:
                 # A cold load reads the multi-gigabyte model from disk (a minute or more on a
                 # slow disk): do it now, not in the first search after the job.
                 threading.Thread(target=self._warm, name="warm-query-model", daemon=True).start()
+
+    def _save_paused(self, job: dict) -> None:
+        rec = {"kind": job["kind"], "limit": job["limit"], "full": job["full"],
+               "paused_at": _iso(time.time()), "stage": job["stage"],
+               "files_done": job["files_done"], "files_total": job["files_total"]}
+        try:
+            self._paused_path.write_text(json.dumps(rec), encoding="utf-8")
+        except OSError:
+            log.exception("could not record the paused job")
 
     def _warm(self) -> None:
         try:
@@ -759,6 +830,22 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
         if not jobs.stop():
             raise HTTPException(409, "no job is running")
         return {"stopping": True}
+
+    @app.post("/api/pause")
+    def api_pause():
+        """Stop the running job where its progress is saved and unload every model."""
+        return jobs.pause()
+
+    @app.post("/api/resume")
+    def api_resume():
+        """Start the paused job again; finished steps are skipped."""
+        try:
+            job = jobs.resume()
+        except LookupError as e:
+            raise HTTPException(409, str(e)) from None
+        except JobBusy as e:
+            raise HTTPException(409, str(e)) from None
+        return {"started": True, "job": job}
 
     @app.get("/api/jobs/current")
     def api_current():

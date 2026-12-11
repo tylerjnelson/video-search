@@ -933,6 +933,62 @@
     updateControls();
   }
 
+  // Top bar: Pause stops the job where its progress is saved and unloads every model;
+  // Resume starts the paused job again.
+  var KIND_NAMES = { ingest: "ingest", upgrade: "upgrade", rescan: "rescan", neardup: "duplicate check",
+                     regroup: "regroup" };
+
+  function kindName(k) { return KIND_NAMES[k] || "back-fill " + k; }
+
+  function renderPower(cur) {
+    var job = cur.job, paused = cur.paused, msg = $("power-msg");
+    var pausing = cur.running && job && job.pausing;
+    $("btn-pause").disabled = !!pausing || state.external;
+    $("btn-pause").textContent = pausing ? "Pausing…" : "Pause";
+    $("btn-resume").hidden = !paused || !!cur.running;
+    $("btn-resume").disabled = state.external;
+    if (paused) $("btn-resume").textContent = "Resume " + kindName(paused.kind);
+    if (pausing) {
+      msg.textContent = "Finishing the current step of " + (job.current_file || "the current file") + "…";
+    } else if (paused && !cur.running) {
+      msg.textContent = "Paused " + fmtDate(paused.paused_at) +
+        (paused.stage && paused.files_total ? " at " + paused.stage + " " + paused.files_done + "/" + paused.files_total : "");
+    } else if (msg.getAttribute("data-flash") && Date.now() < +msg.getAttribute("data-flash")) {
+      // keep a short-lived message
+    } else {
+      msg.textContent = "";
+    }
+  }
+
+  function flashPower(text) {
+    var msg = $("power-msg");
+    msg.textContent = text;
+    msg.setAttribute("data-flash", String(Date.now() + 6000));
+  }
+
+  function pauseAll() {
+    $("btn-pause").disabled = true;
+    post("/api/pause").then(function (r) {
+      if (!r.pausing) flashPower("Nothing running. Models unloaded.");
+      tick();
+      if (!r.pausing) loadStatus();
+    }, function (e) {
+      flashPower("Pause failed: " + e.message);
+      tick();
+    });
+  }
+
+  function resumePaused() {
+    $("btn-resume").disabled = true;
+    post("/api/resume").then(function (r) {
+      flashPower("Resumed " + kindName(r.job.kind) + ".");
+      tick();
+    }, function (e) {
+      flashPower("Could not resume: " + e.message);
+      tick();
+    });
+  }
+
   function fmtCounts(c) {
     if (!c) return "";
     return Object.keys(c).filter(function (k) { return c[k] !== null && c[k] !== 0 && c[k] !== ""; })
@@ -1069,6 +1125,7 @@
     var delay = 4000;
     api("/api/jobs/current").then(function (cur) {
       renderJob(cur);
+      renderPower(cur);
       var finished = prevRunning === true && !cur.running;
       prevRunning = !!cur.running;
       if (finished) onJobFinished();
@@ -1132,6 +1189,8 @@
         startJob("/api/backfill", o);
       });
     });
+    $("btn-pause").addEventListener("click", pauseAll);
+    $("btn-resume").addEventListener("click", resumePaused);
     document.addEventListener("visibilitychange", function () { if (!document.hidden) tick(); });
 
     loadLanguages().then(function () { route(); });

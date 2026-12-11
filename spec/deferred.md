@@ -63,6 +63,7 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - Non-Latin on-screen text on real footage. The per-script OCR re-run was verified on generated videos; the real samples had Latin text only.
 - The preview copy of videos whose picture size changes was checked by its frame sizes and frame count, not watched in the browser that flickered on the original.
 - Show in Explorer reusing an open folder window, selecting the file and coming to the front was checked from WSL (selected item and foreground window read back through the Shell and user32), not clicked from the page.
+- Pause and Resume were checked with a scripted job and, live, with nothing running (GPU memory went from about 4.3 GB to 0.3 GB); pausing a real ingest mid-stage from the page and resuming it was not tried.
 - Playback of codecs the browser cannot decode (some mkv, avi, HEVC) is handled by a "Preview not available, use Open" message; an optional low-resolution preview transcode was never built.
 
 ## 5. Known limitations
@@ -83,6 +84,7 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - **First search after the service starts** loads the query model from disk (20 s to 2 min on a slow disk); start-up loads no model on purpose. Idle unloads keep it in system memory, and a job's end reloads it in the background.
 - **Ingest does not wait for arriving files.** A file still being copied or downloaded (or one that does not yet read to its end) is skipped by that run and counted as waiting; the next click picks it up. A file that still does not decode after 10 minutes unchanged is handled as damaged.
 - **Show in Explorer and the Alt key.** To bring Explorer to the front from a background process, the launcher taps Alt; a program that reacts to a lone Alt press could see it.
+- **Pause waits for the current step.** A pause takes effect between files, like Stop, so a long step on one file (a long transcription or caption) finishes first. The service's own memory (libraries, the clip vectors) stays in use; only the models are freed.
 - **Library folder edits during a run.** Ingest touches only the inbox. A library change made while a job runs is picked up by the next rescan.
 - **No live folder watching.** Windows changes under `/mnt/c` are not seen by inotify, so the inbox is scanned only when a run starts.
 - **Shot detection quality.** PySceneDetect's adaptive detector is used as is; a stronger detector (TransNetV2) was kept as a fallback in case cuts turn out poor on real content.

@@ -500,7 +500,7 @@ def finish(client):
 
 def test_job_lifecycle_progress_and_device_switch(fake):
     client, searcher = fake
-    assert client.get("/api/jobs/current").json() == {"running": False, "job": None}
+    assert client.get("/api/jobs/current").json() == {"running": False, "job": None, "paused": None}
     assert searcher.device == "cuda"
     r = client.post("/api/ingest", json={"limit": 5, "until": "23:59"})
     assert r.status_code == 200 and r.json()["started"]
@@ -627,6 +627,83 @@ def test_stop_request(fake):
     assert client.app.state.jobs.wait(10)
     job = client.get("/api/jobs/current").json()["job"]
     assert job["status"] == "stopped"
+
+
+def test_pause_with_nothing_running_unloads_the_query_model(fake):
+    client, searcher = fake
+    client.get("/api/search", params={"q": "fox"})
+    assert searcher.loaded
+    assert client.post("/api/pause").json() == {"pausing": False, "kind": None}
+    assert not searcher.loaded and searcher._parked is None
+    assert client.get("/api/jobs/current").json()["paused"] is None
+    assert client.post("/api/resume").status_code == 409          # nothing to resume
+
+
+def test_pause_stops_the_job_unloads_and_resume_starts_it_again(fake, cfg, monkeypatch):
+    from videosearch.service import JobManager
+
+    monkeypatch.setattr(JobManager, "warm_after_jobs", True)      # a pause must not warm up
+    client, searcher = fake
+    client.post("/api/ingest", json={"limit": 4})
+    assert FakeIngest.started.wait(10)
+    client.get("/api/search", params={"q": "fox"})                 # loads the model on the CPU
+    assert searcher.loaded
+    assert client.post("/api/pause").json() == {"pausing": True, "kind": "ingest"}
+    assert not searcher.loaded
+    assert client.app.state.jobs.wait(10)
+    cur = client.get("/api/jobs/current").json()
+    assert cur["job"]["status"] == "paused"
+    paused = cur["paused"]
+    assert (paused["kind"], paused["limit"], paused["stage"]) == ("ingest", 4, "probe")
+    assert (paused["files_done"], paused["files_total"]) == (1, 3)
+    assert (cfg.folders.data / "paused.json").is_file()
+    time.sleep(0.2)
+    assert not searcher.loaded and searcher.device == "cuda"
+
+    FakeIngest.started.clear()
+    r = client.post("/api/resume")
+    assert r.status_code == 200 and r.json()["job"]["kind"] == "ingest"
+    assert FakeIngest.started.wait(10)
+    assert FakeIngest.calls[-1][:2] == ("ingest", 4)
+    assert client.get("/api/jobs/current").json()["paused"] is None
+    assert client.post("/api/resume").status_code == 409
+    monkeypatch.setattr(JobManager, "warm_after_jobs", False)    # no thread outliving the test
+    finish(client)
+    assert not (cfg.folders.data / "paused.json").exists()
+
+
+def test_paused_job_survives_a_restart_and_other_jobs_keep_it(fake, cfg):
+    client, _ = fake
+    client.post("/api/backfill", json={"stage": "caption"})
+    assert FakeIngest.started.wait(10)
+    client.post("/api/pause")
+    assert client.app.state.jobs.wait(10)
+    FakeIngest.started.clear()
+    client.post("/api/ingest", json={})                       # another kind: the pause stays
+    assert FakeIngest.started.wait(10)
+    finish(client)
+    client2, _ = make_client(cfg, searcher=Searcher(cfg.folders.db_path, sidecars=cfg.folders.sidecars),
+                             ingest_factory=FakeIngest)
+    assert client2.get("/api/jobs/current").json()["paused"]["kind"] == "caption"
+    FakeIngest.release.clear()
+    FakeIngest.started.clear()
+    assert client2.post("/api/resume").json()["job"]["kind"] == "caption"
+    assert FakeIngest.started.wait(10)
+    FakeIngest.release.set()
+    assert client2.app.state.jobs.wait(10)
+    assert FakeIngest.calls[-1][0] == "caption"
+
+
+def test_a_job_that_ends_before_the_pause_takes_effect_leaves_nothing_paused(fake, cfg):
+    client, _ = fake
+    client.post("/api/ingest", json={})
+    assert FakeIngest.started.wait(10)
+    jobs = client.app.state.jobs
+    with jobs._lock:                       # pressed as the job finished on its own
+        jobs._pausing = True
+    finish(client)
+    cur = client.get("/api/jobs/current").json()
+    assert cur["job"]["status"] == "done" and cur["paused"] is None
 
 
 def test_job_option_validation_and_ids_only(fake):
