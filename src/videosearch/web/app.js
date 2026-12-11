@@ -143,7 +143,7 @@
     tag: "your tag", notes: "your notes", confirmed: "you confirmed", action: "action", names: "name" };
   var activePreview = null;   // only one preview plays at a time
 
-  function makePreview(r, startAt) {
+  function makePreview(r, startAt, label) {
     var box = h("div", { class: "media" });
     var thumbBtn = h("button", { type: "button", class: "thumb-btn",
       "aria-label": "Play preview of " + r.file_name + " at " + U.fmtTime(startAt) });
@@ -157,7 +157,7 @@
     } else {
       thumbBtn.appendChild(h("div", { class: "noimg" }, "no thumbnail"));
     }
-    thumbBtn.appendChild(h("span", { class: "play", "aria-hidden": "true" }, "▶ " + U.fmtTime(startAt)));
+    thumbBtn.appendChild(h("span", { class: "play", "aria-hidden": "true" }, "▶ " + (label || U.fmtTime(startAt))));
     box.appendChild(thumbBtn);
 
     var st = { video: null, pinned: false, timer: null, closeBtn: null, note: null };
@@ -1137,22 +1137,62 @@
     });
   }
 
+  // ------------------------------------------------------------------ browse
+
+  /* Every library video as a grid of preview squares (the same preview as a search result:
+     hover plays silently, a click plays with sound and controls), one section per group folder. */
+  function renderBrowse(d) {
+    var out = $("browse-list");
+    clear(out);
+    var groupsList = d.groups || [];
+    $("browse-info").textContent = d.count
+      ? d.count + " video" + (d.count === 1 ? "" : "s") + " in " + groupsList.length +
+        " group" + (groupsList.length === 1 ? "" : "s")
+      : "The library is empty.";
+    groupsList.forEach(function (g) {
+      var grid = h("div", { class: "browse-grid" });
+      g.videos.forEach(function (v) {
+        var pv = makePreview(v, 0, v.duration ? U.fmtTime(v.duration) : "");
+        grid.appendChild(h("div", { class: "tile" }, pv.el,
+          h("div", { class: "tile-name", title: v.file_name }, v.file_name)));
+      });
+      out.appendChild(h("section", { class: "browse-group" },
+        h("h3", null, g.folder || "Unsorted", " ",
+          h("span", { class: "muted small" }, "(" + g.videos.length + ")")),
+        grid));
+    });
+  }
+
+  function loadBrowse() {
+    $("browse-info").textContent = "Loading…";
+    return api("/api/browse").then(function (d) {
+      if (activePreview) activePreview.stop();
+      renderBrowse(d);
+    }, function (e) { $("browse-info").textContent = e.message; });
+  }
+
   // ------------------------------------------------------------------ tabs and routing
 
   function currentTab() {
     var t = location.hash.replace(/^#/, "");
     if (t === "duplicates" || t === "deleted") return "manage";   // older links
-    return t === "manage" || t === "ingest" ? t : "search";
+    return t === "manage" || t === "ingest" || t === "browse" ? t : "search";
   }
+
+  var shownTab = null;
 
   function route() {
     var tab = currentTab();
-    ["search", "manage", "ingest"].forEach(function (t) {
+    if (tab !== shownTab && activePreview) activePreview.stop();
+    shownTab = tab;
+    document.body.classList.toggle("wide", tab === "browse");
+    ["search", "browse", "manage", "ingest"].forEach(function (t) {
       $("view-" + t).hidden = t !== tab;
       $("tab-" + t).setAttribute("aria-selected", t === tab ? "true" : "false");
     });
     if (tab === "search") { syncForm(currentParams()); runSearch(false); }
     else if (tab === "manage") loadManage();
+    else if (tab === "browse") loadBrowse();
     else { loadStatus(); loadJobList(); }
   }
 

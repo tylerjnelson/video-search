@@ -17,6 +17,7 @@
   <h1 class="brand">Video search</h1>
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button type="button" role="tab" id="tab-search" data-tab="search" aria-selected="true" aria-controls="view-search">Search</button>
+    <button type="button" role="tab" id="tab-browse" data-tab="browse" aria-selected="false" aria-controls="view-browse">Browse</button>
     <button type="button" role="tab" id="tab-manage" data-tab="manage" aria-selected="false" aria-controls="view-manage">Manage</button>
     <button type="button" role="tab" id="tab-ingest" data-tab="ingest" aria-selected="false" aria-controls="view-ingest">Ingest <span id="job-badge" class="badge badge-live" hidden>running</span></button>
   </nav>
@@ -44,6 +45,11 @@
     </form>
     <p id="search-info" class="muted" role="status"></p>
     <div id="results"></div>
+  </section>
+
+  <section id="view-browse" role="tabpanel" aria-labelledby="tab-browse" hidden>
+    <p id="browse-info" class="muted" role="status"></p>
+    <div id="browse-list"></div>
   </section>
 
   <section id="view-manage" role="tabpanel" aria-labelledby="tab-manage" hidden>

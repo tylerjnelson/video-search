@@ -127,3 +127,11 @@ th { color: var(--muted); font-weight: 600; }
 .filecard .media { max-width: 20rem; margin-bottom: .3rem; }
 
 .filecard details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; margin: .4rem 0 0; }
+
+.wide main { max-width: none; }
+.browse-group { margin-bottom: 1.5rem; }
+.browse-group h3 { overflow-wrap: anywhere; }
+.browse-grid { display: grid; grid-template-columns: repeat(auto-fill, 240px); gap: .75rem; justify-content: start; }
+.tile { min-width: 0; }
+.tile-name { font-size: .8rem; color: var(--muted); margin-top: .2rem;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

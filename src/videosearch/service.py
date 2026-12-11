@@ -821,6 +821,36 @@ def create_app(cfg: Config, *, searcher: Searcher | None = None, launcher: Launc
                             "reason": r["reason"], "moved_at": r["moved_at"]})
         return {"moves": out, "enabled": cfg.groups.enabled}
 
+    @app.get("/api/browse")
+    def api_browse():
+        """Every searchable library video, by group folder (named folders A-Z, unsorted last),
+        with a thumbnail from the middle clip and the URL the page plays."""
+        with connect() as con:
+            thumbs: dict[int, list[int]] = {}
+            for r in con.execute("SELECT id, video_id FROM clips WHERE thumb_path IS NOT NULL "
+                                 "AND thumb_path != '' ORDER BY video_id, idx"):
+                thumbs.setdefault(r["video_id"], []).append(r["id"])
+            rows = con.execute("SELECT id, path, sha256, duration FROM videos WHERE status='done' "
+                               "AND duplicate_of IS NULL AND missing=0").fetchall()
+        by_folder: dict[str, list[dict]] = {}
+        for r in rows:
+            g = groups.group_of(cfg, r["path"])
+            if g is None:
+                continue
+            tag = media_tag(r["sha256"])
+            clip_ids = thumbs.get(r["id"])
+            by_folder.setdefault(g, []).append({
+                "video_id": r["id"], "file_name": Path(r["path"]).name,
+                "duration": r["duration"],
+                "video_url": f"/api/video/{r['id']}?v={tag}",
+                "thumbnail": (f"/api/thumb/{clip_ids[len(clip_ids) // 2]}?v={tag}"
+                              if clip_ids else None)})
+        out = []
+        for g in sorted(by_folder, key=lambda f: (f == "", f.casefold())):
+            vids = sorted(by_folder[g], key=lambda v: v["file_name"].casefold())
+            out.append({"folder": g, "videos": vids})
+        return {"groups": out, "count": sum(len(g["videos"]) for g in out)}
+
     @app.post("/api/backfill")
     def api_backfill(opts: BackfillOptions):
         return start_job(opts.stage, opts.limit, opts.until)

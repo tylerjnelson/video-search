@@ -159,6 +159,36 @@ def test_languages_and_duplicates(cfg, lib):
     assert [(c["video_id"], c["file_name"]) for c in g["copies"]] == [(lib.copy, "a_copy.mp4")]
 
 
+def test_browse_lists_library_videos_by_group_folder(cfg, lib):
+    folder = cfg.folders.library
+    con = db.connect(cfg.folders.db_path)
+    (folder / "Zebra").mkdir()
+    (folder / "alpha").mkdir()
+    z = add_video(con, "z.mp4", path=str(folder / "Zebra" / "z.mp4"))
+    x2 = add_video(con, "B2.mp4", path=str(folder / "alpha" / "B2.mp4"))
+    x1 = add_video(con, "a1.mp4", path=str(folder / "alpha" / "a1.mp4"))
+    for i in range(3):
+        add_clip(con, x1, i)
+    add_video(con, "gone.mp4", path=str(folder / "alpha" / "gone.mp4"))
+    con.execute("UPDATE videos SET missing=1 WHERE orig_name='gone.mp4'")
+    add_video(con, "busy.mp4", status="failed", path=str(folder / "alpha" / "busy.mp4"))
+    add_video(con, "out.mp4", path="/elsewhere/out.mp4")
+    con.commit()
+    con.close()
+    client, _ = make_client(cfg)
+    d = client.get("/api/browse").json()
+    assert [(g["folder"], [v["video_id"] for v in g["videos"]]) for g in d["groups"]] == [
+        ("alpha", [x1, x2]), ("Zebra", [z]), ("", [lib.a, lib.b])]   # copies and missing left out
+    assert d["count"] == 5
+    a1 = d["groups"][0]["videos"][0]
+    con = db.connect(cfg.folders.db_path)
+    mid = [r[0] for r in con.execute("SELECT id FROM clips WHERE video_id=? ORDER BY idx", (x1,))][1]
+    con.close()
+    assert a1["file_name"] == "a1.mp4" and a1["thumbnail"].startswith(f"/api/thumb/{mid}?v=")
+    assert a1["video_url"].startswith(f"/api/video/{x1}?v=")
+    assert d["groups"][1]["videos"][0]["thumbnail"] is None
+
+
 # ------------------------------------------------------------------ media
 
 def test_thumbnail(cfg, lib):

@@ -64,6 +64,7 @@ Most of the Windows side was exercised in a live test (ingest from the page, sam
 - The preview copy of videos whose picture size changes was checked by its frame sizes and frame count, not watched in the browser that flickered on the original.
 - Show in Explorer reusing an open folder window, selecting the file and coming to the front was checked from WSL (selected item and foreground window read back through the Shell and user32), not clicked from the page.
 - Pause and Resume were checked with a scripted job and, live, with nothing running (GPU memory went from about 4.3 GB to 0.3 GB); pausing a real ingest mid-stage from the page and resuming it was not tried.
+- The Browse tab was checked through its API on the live library (all videos, by folder, about 20 ms) and its page script by eye; scrolling the full grid in the browser was not tried.
 - Playback of codecs the browser cannot decode (some mkv, avi, HEVC) is handled by a "Preview not available, use Open" message; an optional low-resolution preview transcode was never built.
 
 ## 5. Known limitations
