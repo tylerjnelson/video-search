@@ -100,6 +100,7 @@ import numpy as np
 
 from . import (actions as actmod, audio, confirmed as confmod, db, embed, names as namesmod, neardup, notes as notemod,
                subjects as subj, tags as tagmod)
+from . import memory
 from .config import KEYWORD_MODES
 
 log = logging.getLogger(__name__)
@@ -447,16 +448,7 @@ class Searcher:
                     log.exception("could not park the query model in system memory")
                     self._parked = None
             embedder = None
-        import gc
-
-        gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except ImportError:
-            pass
+        memory.release()                       # freed weights go back to the OS, not glibc's pools
 
     def unload_if_idle(self, minutes: float) -> bool:
         """Unload when the model has been unused for `minutes` (<= 0 means never)."""

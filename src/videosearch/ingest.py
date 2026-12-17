@@ -36,6 +36,7 @@ import numpy as np
 
 from . import (actions, audio, caption, confirmed, db, embed, frames, groups, names, neardup, notes, ocr,
                preview, segment, subjects, tags, transcribe)
+from . import memory
 from .config import Config
 from .fsutil import move_unique, read_json, sha256_file, unique_destination, write_json
 from .inbox import arrived, scan_inbox
@@ -47,13 +48,7 @@ log = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- stages
 
 def _free_gpu() -> None:
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except ImportError:
-        pass
+    memory.release()
 
 
 def _clips(con: sqlite3.Connection, video_id: int) -> list[tuple[int, float, float]]:
