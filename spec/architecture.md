@@ -81,6 +81,27 @@ Ingest is manual: the inbox is scanned only when a run starts (from the page, `v
 
 Every stage is required for a new file and recorded in `video_stages(video_id, stage, version)`. All stage versions together are hashed into `videos.pipeline_version`.
 
+At a glance (details in the table below, models in section 3.5):
+
+| # | Stage | Model | In short |
+|---|---|---|---|
+| 1 | `probe` | none (ffprobe) | Duration, size, codecs; finds a damaged end |
+| 2 | `transcribe` | Whisper large-v3 and large-v3-turbo | Speech to text, spoken language |
+| 3 | `segment` | none (PySceneDetect) | Splits the video into clips |
+| 4 | `translate` | Whisper large-v3 | English text of non-English speech |
+| 5 | `ocr` | PP-OCRv6 small | On-screen text and its language |
+| 6 | `thumbs` | none (ffmpeg) | One thumbnail per clip |
+| 7 | `audio` | AST sound tagger | Sound tags, loudness, speech rate |
+| 8 | `caption` | Qwen3-VL-8B | What happens in the clip, 2-3 sentences |
+| 9 | `names` | Qwen3-VL-8B (still loaded) | Recognised proper names |
+| 10 | `subjects` | Qwen3-VL-2B | Main subjects |
+| 11 | `actions` | Qwen3-VL-2B (still loaded) | Subject + verb phrases, mouth movement |
+| 12 | `characters` | WD EVA02-Large tagger | Drawn-character tags |
+| 13 | `embed` | Qwen3-VL-Embedding-2B | One vector per clip from frames and text |
+| 14 | `preview` | none (ffmpeg) | Preview copy, only when the frame size changes |
+
+In detail:
+
 | # | Stage (version) | Produces | Notes |
 |---|---|---|---|
 | 1 | `probe` (1) | `probe.json`, duration, fps, size, codecs on `videos` | ffprobe. **Damaged files:** the last 2 s of the picture are decoded; if that reports errors, the whole video stream is listed frame by frame, and when the picture stops decoding more than 1 s before the declared end (a broken download or copy), the duration becomes the end of the last decodable frame (`decodable_duration` in `probe.json`), so the clips and every later stage use only the part that plays. |
@@ -116,6 +137,24 @@ Every stage is required for a new file and recorded in `video_stages(video_id, s
 - **Stop.** The first Ctrl-C (or `POST /api/jobs/stop`) sets a stop flag with the same effect; a second Ctrl-C aborts at once. A stopped run leaves files that finished every stage moved to the library and the rest in the inbox with their markers; the job status is `stopped`. ffmpeg and ffprobe run in their own process group so a terminal Ctrl-C does not kill a decode and fail the file.
 - **Pause and Resume.** `POST /api/pause` (the Pause button in the page's top bar) sends the same stop request to the running job, so it ends after the current step of the current file; every step already finished is kept. It unloads the query model at once (the copy parked in system memory too), the job's own models are freed as it stops, and no warm-up follows. When work was left, the job (kind, limit, where it stopped) is written to `paused.json` in the data folder, the job status shows `paused`, and `POST /api/resume` starts the same job again; finished steps are skipped. The record survives a restart; starting the same kind of job by hand clears it, another kind leaves it. Rescan, duplicate check and regroup take no stop request and simply finish. With nothing running, Pause only unloads the query model; the next search loads it again from disk.
 - **Job records.** Each ingest, back-fill and upgrade writes a `jobs` row (kind, times, status `running | done | stopped | failed`, counts as JSON, error).
+
+### 3.5 Models
+
+Ingest uses 7 GPU models, plus small OCR models on the CPU. GPU models load in stage order, once per batch, and are freed before the next group loads; a stage with nothing to do loads nothing.
+
+| Model | Stages | Runs on | Loads |
+|---|---|---|---|
+| Whisper `large-v3` (faster-whisper, float16) | `transcribe`, `translate` | GPU | With turbo for `transcribe`; a second time for `translate`, only if a video has non-English speech |
+| Whisper `large-v3-turbo` (faster-whisper, float16) | `transcribe` | GPU | Together with `large-v3` |
+| `MIT/ast-finetuned-audioset-10-10-0.4593` (AST) | `audio` | GPU | Once |
+| `Qwen/Qwen3-VL-8B-Instruct` (4-bit) | `caption`, `names` | GPU | Once for both stages |
+| `Qwen/Qwen3-VL-2B-Instruct` | `subjects`, `actions` | GPU | Once for both stages |
+| `SmilingWolf/wd-eva02-large-tagger-v3` | `characters` | GPU | Once |
+| `Qwen/Qwen3-VL-Embedding-2B` | `embed` (and search queries) | GPU | Once |
+| PP-OCRv6 small, detection and recognition (RapidOCR) | `ocr` | CPU | Once |
+| PP-OCRv5/v4 recognition, one per script (9 available) | `ocr` | CPU | Each on first need, when a text box reads as unsure |
+
+The text language of `ocr` comes from the lingua library, also on the CPU. The steps after the stages (possible duplicates, grouping) load no model: they use the stored vectors and subjects.
 
 ## 4. Clip segmentation rules
 

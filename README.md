@@ -34,6 +34,20 @@ Common commands:
 
 Run `videosearch --help` for the rest.
 
+## Models
+
+Ingest runs these one after another; details in [`spec/architecture.md`](spec/architecture.md) (sections 3.2 and 3.5).
+
+| Step | Model |
+|---|---|
+| Speech and translation | Whisper large-v3, large-v3-turbo |
+| On-screen text | PP-OCRv6 small (CPU) |
+| Sounds | AST AudioSet tagger |
+| Captions and names | Qwen3-VL-8B |
+| Subjects and actions | Qwen3-VL-2B |
+| Drawn characters | WD EVA02-Large tagger |
+| Clip vectors and search | Qwen3-VL-Embedding-2B |
+
 ## More
 
 - [`docs/setup.md`](docs/setup.md): requirements, install, Windows start and autostart, contributing.
